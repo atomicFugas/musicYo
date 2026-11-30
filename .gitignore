@@ -1,0 +1,24 @@
+# macOS and Xcode
+.DS_Store
+.build/
+DerivedData/
+build/
+xcuserdata/
+*.xcuserstate
+*.xcarchive
+*.app
+*.dSYM
+*.dSYM.zip
+
+# Сборки публикуются через GitHub Releases
+/*.dmg
+/*.pkg
+/*.zip
+
+# Локальные настройки и данные аккаунтов
+.env
+.env.*
+config.json
+*.local.xcconfig
+*.p12
+*.mobileprovision
