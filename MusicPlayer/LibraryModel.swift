@@ -40,7 +40,7 @@ final class LibraryModel {
     private(set) var playlistCovers: [UUID: Data] = [:]
     private(set) var searchHistory = Array(((try? JSONDecoder().decode(
         [SearchSelection].self, from: UserDefaults.standard.data(forKey: "searchHistory") ?? Data()
-    )) ?? []).prefix(10)) {
+    )) ?? []).prefix(5)) {
         didSet { UserDefaults.standard.set(try? JSONEncoder().encode(searchHistory), forKey: "searchHistory") }
     }
 
@@ -51,7 +51,14 @@ final class LibraryModel {
     }
 
     func rememberSearchSelection(_ selection: SearchSelection) {
-        searchHistory = [selection] + searchHistory.lazy.filter { $0 != selection }.prefix(9)
+        let id = selection.id
+        var first = selection
+        if case .track = selection,
+           let previous = searchHistory.first(where: { $0.id == id }),
+           case .yandexTrack = previous {
+            first = previous
+        }
+        searchHistory = [first] + searchHistory.lazy.filter { $0.id != id }.prefix(4)
     }
 
     func refresh() {

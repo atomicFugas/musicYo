@@ -8,6 +8,9 @@ struct HomeStage<Actions: View>: View {
     let yandex: YandexMusic
     let isVisible: Bool
     let allowsAudioVisualization: Bool
+    let carouselSettings: HomeCarouselSettings
+    @Binding var showCarouselEditor: Bool
+    let openAccounts: () -> Void
     let playLibrary: () -> Void
     let expand: () -> Void
     let openQueue: () -> Void
@@ -19,18 +22,23 @@ struct HomeStage<Actions: View>: View {
     let waveForCurrent: (Track) -> Void
     let playRecommendation: (YandexMusicAPI.Recommendation) -> Void
     let openRecommendation: (YandexMusicAPI.Recommendation) -> Void
+    let playArtist: (YandexMusicAPI.SearchArtist) -> Void
+    let openArtist: (YandexMusicAPI.SearchArtist) -> Void
+    let playLocalShortcut: ([Track], Bool) -> Void
     let openPlaylist: (UUID) -> Void
     let openFavorites: () -> Void
     @ViewBuilder let trackActions: (Track) -> Actions
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var opensAccountsAfterEditor = false
     private let carouselSpacing: CGFloat = 3
     private let carouselPadding: CGFloat = 8
 
     var body: some View {
         GeometryReader { geometry in
             let size = geometry.size
-            let localItems = shortcuts
-            let serviceItems = recommendationShortcuts
+            let localItems = shortcuts.filter { !carouselSettings.hiddenLocal.contains($0.id) }
+            let defaultServiceItems = recommendationShortcuts
+            let serviceItems = serviceShortcuts(defaults: defaultServiceItems)
             let laneCount = (localItems.isEmpty ? 0 : 1) + (serviceItems.isEmpty ? 0 : 1)
             let laneWidth = max(1, (min(size.width * 0.42, 282) - 2 * carouselPadding - carouselSpacing) / 2)
             let sidebarWidth = laneCount == 0 ? 0 : CGFloat(laneCount) * laneWidth
@@ -45,12 +53,12 @@ struct HomeStage<Actions: View>: View {
                 player(layout: layout)
                     .frame(width: layout.width, height: size.height)
                     .overlay(alignment: .topLeading) {
-                        if yandex.account != nil, serviceItems.isEmpty { recommendationsStatus.padding(14) }
+                        if yandex.account != nil, serviceItems.isEmpty, defaultServiceItems.isEmpty {
+                            recommendationsStatus.padding(14)
+                        }
                     }
                     .overlay(alignment: .topTrailing) {
-                        if playback.current != nil {
-                            utilities.padding(15).transition(.opacity)
-                        }
+                        utilities.padding(15)
                     }
             }
             .background {
@@ -61,11 +69,24 @@ struct HomeStage<Actions: View>: View {
                     .allowsHitTesting(false)
             }
             .clipShape(.rect(cornerRadius: 25))
-            .animation(reduceMotion ? nil : .smooth(duration: 0.42), value: laneCount)
+            .animation(reduceMotion || !isVisible ? nil : .smooth(duration: 0.42), value: laneCount)
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 10)
-        .animation(reduceMotion ? nil : .smooth(duration: 0.54), value: playback.current != nil)
+        .animation(reduceMotion || !isVisible ? nil : .smooth(duration: 0.54), value: playback.current != nil)
+        .sheet(isPresented: $showCarouselEditor, onDismiss: {
+            if opensAccountsAfterEditor {
+                opensAccountsAfterEditor = false
+                openAccounts()
+            }
+        }) {
+            HomeCarouselEditor(settings: carouselSettings, yandex: yandex, localItems: shortcuts,
+                               automaticItems: recommendationShortcuts, libraryLoading: library.loading,
+                               openAccounts: {
+                                   opensAccountsAfterEditor = true
+                                   showCarouselEditor = false
+                               }, close: { showCarouselEditor = false })
+        }
     }
 
     private func player(layout: HomeTrackLayout) -> some View {
@@ -165,10 +186,16 @@ struct HomeStage<Actions: View>: View {
 
     private var utilities: some View {
         HStack(spacing: 3) {
-            PlayerIcon(symbol: "list.bullet", title: "Открыть очередь", action: openQueue)
-            PlayerIcon(symbol: "slider.vertical.3", title: "Эквалайзер",
-                       active: playback.equalizerEnabled, action: openEqualizer)
-            VolumeButton(playback: playback, arrowEdge: .bottom)
+            if playback.current != nil {
+                PlayerIcon(symbol: "list.bullet", title: "Открыть очередь", action: openQueue)
+                PlayerIcon(symbol: "slider.vertical.3", title: "Эквалайзер",
+                           active: playback.equalizerEnabled, action: openEqualizer)
+                VolumeButton(playback: playback, arrowEdge: .bottom)
+            }
+            PlayerIcon(symbol: "rectangle.3.group", title: "Редактор каруселей") {
+                showCarouselEditor = true
+            }
+            .accessibilityIdentifier("home.carouselEditor")
         }
         .padding(4)
         .glassEffect(.regular, in: .capsule)
@@ -239,11 +266,7 @@ struct HomeStage<Actions: View>: View {
 
     private var recommendationShortcuts: [HomeShortcut] {
         guard yandex.account != nil else { return [] }
-        let playlists = yandex.recommendations.map { item in
-            HomeShortcut(id: .recommendation(item.id), title: item.title, category: "Яндекс Музыка",
-                         symbol: "music.note.list", coverURL: item.coverURL,
-                         hue: nil, circular: false, preview: { openRecommendation(item) }) { playRecommendation(item) }
-        }
+        let playlists = yandex.recommendations.map { playlistShortcut($0, category: "Подборка Яндекса") }
         let moodCovers = yandex.moodWaves.map(HomeMoodCover.init)
         let assignedCovers = Set(moodCovers.compactMap { $0 })
         let unusedCovers = HomeMoodCover.fallbacks.filter { !assignedCovers.contains($0) }
@@ -273,20 +296,42 @@ struct HomeStage<Actions: View>: View {
         return recommendations
     }
 
+    private func serviceShortcuts(defaults: [HomeShortcut]) -> [HomeShortcut] {
+        guard let uid = yandex.account?.uid else { return [] }
+        let selection = carouselSettings.yandexSelection(for: uid)
+        var seen = Set<HomeShortcut.ID>()
+        let artists = selection.artists.map { artist in
+            HomeShortcut(id: .yandexArtist(artist.id), title: artist.name, category: "Артист",
+                         symbol: "music.microphone", coverURL: artist.coverURL,
+                         hue: nil, circular: true, preview: { openArtist(artist) }) { playArtist(artist) }
+        }
+        let playlists = selection.playlists.map { playlistShortcut($0, category: "Плейлист") }
+        return (defaults + artists + playlists).filter {
+            !selection.hidden.contains($0.id) && seen.insert($0.id).inserted
+        }
+    }
+
+    private func playlistShortcut(_ item: YandexMusicAPI.Recommendation, category: String) -> HomeShortcut {
+        HomeShortcut(id: .recommendation(item.id), title: item.title, category: category,
+                     symbol: "music.note.list", coverURL: item.coverURL,
+                     hue: nil, circular: false, preview: { openRecommendation(item) }) { playRecommendation(item) }
+    }
+
     private func shortcut(id: HomeShortcut.ID, title: String, category: String? = nil, symbol: String, artwork: Data? = nil,
                           hue: Double? = nil, circular: Bool = false, tracks: [Track], shuffled: Bool,
                           preview: (() -> Void)? = nil) -> HomeShortcut {
         HomeShortcut(id: id, title: title, category: category, symbol: symbol,
                      artwork: hue == nil ? artwork ?? tracks.first(where: { $0.artwork != nil })?.artwork : nil,
                      hue: hue, circular: circular, preview: preview) {
-            playback.start(tracks, shuffled: shuffled)
+            playLocalShortcut(tracks, shuffled)
         }
     }
 }
 
-private struct HomeShortcut: Identifiable {
-    enum ID: Hashable {
-        case favorites, playlist(UUID), genre(String), collection(TrackCollection.Key), recommendation(String), trackWave, moodWave(String)
+struct HomeShortcut: Identifiable {
+    enum ID: Codable, Hashable {
+        case favorites, playlist(UUID), genre(String), collection(TrackCollection.Key)
+        case recommendation(String), trackWave, moodWave(String), yandexArtist(String)
     }
 
     let id: ID
@@ -302,7 +347,7 @@ private struct HomeShortcut: Identifiable {
     let action: () -> Void
 }
 
-private enum HomeMoodCover: String {
+enum HomeMoodCover: String {
     case calm = "MoodCalm"
     case energetic = "MoodEnergetic"
     case cheerful = "MoodCheerful"
@@ -376,7 +421,9 @@ private struct HomeCarousels: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .contentShape(.rect)
+        .allowsHitTesting(isVisible)
         .onContinuousHover { phase in
+            guard isVisible else { return }
             switch phase {
             case .active(let point):
                 if hasBothLanes {
@@ -388,7 +435,7 @@ private struct HomeCarousels: View {
                 hoveredLane = nil
             }
         }
-        .animation(reduceMotion ? nil : .smooth(duration: 0.25), value: activeLane)
+        .animation(reduceMotion || !isVisible ? nil : .smooth(duration: 0.25), value: activeLane)
         .onChange(of: isVisible) {
             if !isVisible {
                 hoveredLane = nil
@@ -428,7 +475,6 @@ private struct HomeCarouselLane: View {
     let curveTravel: CGFloat
     let onDragChange: (Bool) -> Void
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @Environment(\.colorScheme) private var colorScheme
     @State private var motion = ShortcutMotion()
     @State private var dragOrigin: CGFloat?
     @GestureState private var isDragging = false
@@ -540,7 +586,7 @@ private struct HomeCarouselLane: View {
     @ViewBuilder private func card(_ item: HomeShortcut, width: CGFloat) -> some View {
         let imageSize = isFocused ? min(thumbnail, max(1, width * 0.35)) : width
         let label = HStack(spacing: isFocused ? 8 : 0) {
-            preview(item, size: imageSize)
+            HomeShortcutArtwork(item: item, size: imageSize)
             if isFocused {
                 Text(item.title)
                     .font(.caption.weight(.semibold))
@@ -584,33 +630,6 @@ private struct HomeCarouselLane: View {
 
     private var canActivateCard: Bool { dragOrigin == nil && Date() >= suppressClickUntil }
 
-    private func preview(_ item: HomeShortcut, size: CGFloat) -> some View {
-        let tint = item.hue.map {
-            Color(hue: $0, saturation: 0.7, brightness: colorScheme == .dark ? 1 : 0.64)
-        }
-        let corner = item.circular ? size / 2 : 13
-        return Group {
-            if let moodCover = item.moodCover {
-                Image(moodCover.rawValue)
-                    .resizable()
-                    .scaledToFill()
-                    .frame(width: size, height: size)
-                    .clipShape(.rect(cornerRadius: corner))
-            } else if let artwork = item.artwork {
-                ArtworkView(data: artwork, cornerRadius: corner)
-            } else if let url = item.coverURL {
-                ServiceArtwork(url: url, cornerRadius: corner)
-            } else {
-                Image(systemName: item.symbol)
-                    .font(.system(size: size * 0.43, weight: .semibold))
-                    .foregroundStyle(tint ?? Color.secondary)
-                    .shadow(color: tint?.opacity(0.58) ?? .clear, radius: 12)
-            }
-        }
-        .frame(width: size, height: size)
-        .accessibilityHidden(true)
-    }
-
     private var drag: some Gesture {
         DragGesture(minimumDistance: 6)
             .updating($isDragging) { _, active, _ in active = true }
@@ -634,6 +653,39 @@ private struct HomeCarouselLane: View {
         guard dragOrigin == nil else { return }
         let now = Date()
         motion = ShortcutMotion(distance: motion.position(at: now) + delta, date: now, speed: speed)
+    }
+}
+
+struct HomeShortcutArtwork: View {
+    let item: HomeShortcut
+    let size: CGFloat
+    @Environment(\.colorScheme) private var colorScheme
+
+    var body: some View {
+        let tint = item.hue.map {
+            Color(hue: $0, saturation: 0.7, brightness: colorScheme == .dark ? 1 : 0.64)
+        }
+        let corner = item.circular ? size / 2 : min(13, size / 4)
+        Group {
+            if let moodCover = item.moodCover {
+                Image(moodCover.rawValue)
+                    .resizable()
+                    .scaledToFill()
+                    .frame(width: size, height: size)
+                    .clipShape(.rect(cornerRadius: corner))
+            } else if let artwork = item.artwork {
+                ArtworkView(data: artwork, cornerRadius: corner)
+            } else if let url = item.coverURL {
+                ServiceArtwork(url: url, cornerRadius: corner)
+            } else {
+                Image(systemName: item.symbol)
+                    .font(.system(size: size * 0.43, weight: .semibold))
+                    .foregroundStyle(tint ?? Color.secondary)
+                    .shadow(color: tint?.opacity(0.58) ?? .clear, radius: 12)
+            }
+        }
+        .frame(width: size, height: size)
+        .accessibilityHidden(true)
     }
 }
 

@@ -20,11 +20,12 @@ struct YandexMusicAPI: Sendable {
         var name: String { [displayName, login].compactMap { $0 }.first { !$0.isEmpty } ?? "Яндекс ID" }
     }
 
-    struct Recommendation: Identifiable, Sendable {
+    struct Recommendation: Codable, Identifiable, Sendable {
         let owner: Int64
         let kind: Int
         let title: String
         let coverURL: URL?
+        var playlistUuid: UUID? = nil
         var chartID: String? = nil
         var chartTracks: [Track]? = nil
         var id: String { chartID ?? "\(owner):\(kind)" }
@@ -37,7 +38,7 @@ struct YandexMusicAPI: Sendable {
         let coverURL: URL?
     }
 
-    struct SearchArtist: Identifiable, Sendable {
+    struct SearchArtist: Codable, Identifiable, Sendable {
         let id: String
         let name: String
         let coverURL: URL?
@@ -186,6 +187,24 @@ struct YandexMusicAPI: Sendable {
         }
     }
 
+    func accountArtists(_ uid: Int64) async throws -> [SearchArtist] {
+        struct Like: Decodable { let artist: ServiceTrack.Artist? }
+        let likes: [Like] = try await request("users/\(uid)/likes/artists", query: [
+            .init(name: "with-timestamps", value: "true")
+        ])
+        return likes.compactMap { $0.artist?.searchArtist }
+    }
+
+    func accountPlaylists(_ uid: Int64, liked: Bool) async throws -> [Recommendation] {
+        if liked {
+            struct Like: Decodable { let playlist: PlaylistData? }
+            let likes: [Like] = try await request("users/\(uid)/likes/playlists")
+            return likes.compactMap { $0.playlist?.recommendation }
+        }
+        let playlists: [PlaylistData] = try await request("users/\(uid)/playlists/list")
+        return playlists.compactMap { $0.recommendation(defaultOwner: uid) }
+    }
+
     func favorites(_ uid: Int64, previous: Favorites?) async throws -> Favorites {
         struct Favorite: Decodable { let id: TrackID; let albumId: TrackID? }
         struct Library: Decodable { let revision: Int64; let tracks: [Favorite] }
@@ -276,11 +295,8 @@ struct YandexMusicAPI: Sendable {
         let playlists = (result.playlists?.results ?? []).compactMap(\.recommendation)
             .filter { playlistIDs.insert($0.id).inserted }
         var artistIDs = Set<String>()
-        let artists = (result.artists?.results ?? []).compactMap { item -> SearchArtist? in
-            guard let id = item.id?.value, Self.isTrackID(id), artistIDs.insert(id).inserted,
-                  let name = item.name, !name.isEmpty else { return nil }
-            return SearchArtist(id: id, name: name, coverURL: Self.coverURL(item.cover?.uri ?? item.ogImage))
-        }
+        let artists = (result.artists?.results ?? []).compactMap(\.searchArtist)
+            .filter { artistIDs.insert($0.id).inserted }
         return SearchResults(playlists: playlists, artists: artists,
                              tracks: unique(result.tracks?.results?.compactMap(\.localMusicTrack) ?? []))
     }
@@ -294,16 +310,18 @@ struct YandexMusicAPI: Sendable {
         return unique(page.tracks.compactMap(\.localMusicTrack))
     }
 
+    func artists(forTrackID id: String) async throws -> [SearchArtist] {
+        guard Self.isTrackID(id) else { throw Failure.invalidResponse }
+        let tracks: [ServiceTrack] = try await request("tracks/\(id)")
+        var seen = Set<String>()
+        return (tracks.first { $0.id?.value == id }?.artists ?? [])
+            .compactMap(\.searchArtist).filter { seen.insert($0.id).inserted }
+    }
+
     private struct SearchResponse: Decodable {
         struct Group<Item: Decodable>: Decodable { let results: [Item]? }
-        struct Artist: Decodable {
-            let id: TrackID?
-            let name: String?
-            let cover: PlaylistData.Cover?
-            let ogImage: String?
-        }
         let tracks: Group<ServiceTrack>?
-        let artists: Group<Artist>?
+        let artists: Group<ServiceTrack.Artist>?
         let playlists: Group<PlaylistData>?
     }
 
@@ -510,7 +528,20 @@ struct YandexMusicAPI: Sendable {
     struct WrappedTrack: Decodable, Sendable { let track: ServiceTrack? }
 
     struct ServiceTrack: Decodable, Sendable {
-        struct Artist: Decodable, Sendable { let name: String? }
+        struct Artist: Decodable, Sendable {
+            struct Cover: Decodable, Sendable { let uri: String? }
+
+            let id: TrackID?
+            let name: String?
+            let cover: Cover?
+            let ogImage: String?
+
+            var searchArtist: SearchArtist? {
+                guard let id = id?.value, YandexMusicAPI.isTrackID(id), let name, !name.isEmpty else { return nil }
+                return SearchArtist(id: id, name: name, coverURL: YandexMusicAPI.coverURL(cover?.uri ?? ogImage))
+            }
+        }
+
         struct Album: Decodable, Sendable {
             struct Position: Decodable, Sendable { let volume: Int?; let index: Int? }
             let id: Int?
@@ -561,13 +592,17 @@ struct YandexMusicAPI: Sendable {
         struct Owner: Decodable { let uid: Int64? }
         let owner: Owner?
         let kind: Int?
+        let playlistUuid: String?
         let title: String?
         let cover: Cover?
         let tracks: [WrappedTrack]?
 
-        var recommendation: Recommendation? {
-            guard let owner = owner?.uid, let kind, let title, !title.isEmpty else { return nil }
-            return Recommendation(owner: owner, kind: kind, title: title, coverURL: YandexMusicAPI.coverURL(cover?.uri))
+        var recommendation: Recommendation? { recommendation(defaultOwner: nil) }
+
+        func recommendation(defaultOwner: Int64?) -> Recommendation? {
+            guard let owner = owner?.uid ?? defaultOwner, let kind, let title, !title.isEmpty else { return nil }
+            return Recommendation(owner: owner, kind: kind, title: title, coverURL: YandexMusicAPI.coverURL(cover?.uri),
+                                  playlistUuid: playlistUuid.flatMap(UUID.init(uuidString:)))
         }
     }
 

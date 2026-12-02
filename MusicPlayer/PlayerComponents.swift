@@ -37,23 +37,33 @@ struct RoundSectionButton: View {
     let size: CGFloat
     var prominent = false
     let action: () -> Void
-    @Environment(\.isEnabled) private var isEnabled
 
     var body: some View {
         Button(action: action) {
-            Image(systemName: symbol)
-                .font(.system(size: prominent ? 15 : 12, weight: .semibold))
-                .offset(x: symbol == "play.fill" ? 1 : 0)
-                .foregroundStyle(prominent ? Color(nsColor: .alternateSelectedControlTextColor) : .primary)
-                .frame(width: size, height: size)
-                .background(prominent ? Color.accentColor : Color.primary.opacity(0.07), in: .circle)
-                .overlay { Circle().strokeBorder(.primary.opacity(0.08)) }
-                .contentShape(.circle)
-                .opacity(isEnabled ? 1 : 0.4)
+            RoundSectionIcon(symbol: symbol, size: size, prominent: prominent)
         }
         .buttonStyle(PlayerPressStyle())
         .help(title)
         .accessibilityLabel(title)
+    }
+}
+
+struct RoundSectionIcon: View {
+    let symbol: String
+    let size: CGFloat
+    let prominent: Bool
+    @Environment(\.isEnabled) private var isEnabled
+
+    var body: some View {
+        Image(systemName: symbol)
+            .font(.system(size: prominent ? 15 : 12, weight: .semibold))
+            .offset(x: symbol == "play.fill" ? 1 : 0)
+            .foregroundStyle(prominent ? Color(nsColor: .alternateSelectedControlTextColor) : .primary)
+            .frame(width: size, height: size)
+            .background(prominent ? Color.accentColor : Color.primary.opacity(0.07), in: .circle)
+            .overlay { Circle().strokeBorder(.primary.opacity(0.08)) }
+            .contentShape(.circle)
+            .opacity(isEnabled ? 1 : 0.4)
     }
 }
 
@@ -174,9 +184,14 @@ struct TrackDetails: View {
     let original: Track
     let library: LibraryModel
     let playback: Playback
+    let openArtist: (YandexMusicAPI.SearchArtist) -> Void
     let close: () -> Void
+    @Environment(YandexMusic.self) private var yandex
     @State private var page = Page.information
     @State private var artworkError = false
+    @State private var artists: [YandexMusicAPI.SearchArtist] = []
+    @State private var loadingArtists = false
+    @State private var artistsError: String?
 
     private var track: Track { library.byID[original.id] ?? original }
 
@@ -198,27 +213,30 @@ struct TrackDetails: View {
 
             HStack(alignment: .top, spacing: 22) {
                 VStack(alignment: .leading, spacing: 8) {
-                    ArtworkView(data: track.artwork, cornerRadius: 14, placeholderSize: 39)
+                    TrackArtwork(track: track, cornerRadius: 14, placeholderSize: 39)
                         .frame(width: 146, height: 146)
-                    imageMenu("Обложка трека", symbol: "photo", target: .track(track.id))
-                    if !track.artist.isEmpty {
-                        imageMenu("Фото артиста", symbol: "person.crop.circle", target: .artist(track.artist))
+                    if track.url.isFileURL {
+                        imageMenu("Обложка трека", symbol: "photo", target: .track(track.id))
+                        if !track.artist.isEmpty {
+                            imageMenu("Фото артиста", symbol: "person.crop.circle", target: .artist(track.artist))
+                        }
                     }
                 }
                 .frame(width: 146, alignment: .leading)
 
                 VStack(alignment: .leading, spacing: 12) {
-                    Picker("Сведения", selection: $page) {
-                        ForEach(Page.allCases, id: \.self) { item in Text(item.rawValue).tag(item) }
+                    if track.url.isFileURL {
+                        Picker("Сведения", selection: $page) {
+                            ForEach(Page.allCases, id: \.self) { item in Text(item.rawValue).tag(item) }
+                        }
+                        .pickerStyle(.segmented)
+                        .labelsHidden()
                     }
-                    .pickerStyle(.segmented)
-                    .labelsHidden()
-
                     ScrollView {
                         VStack(alignment: .leading, spacing: 10) {
                             if page == .information {
                                 field("Название", value: track.title)
-                                field("Артист", value: track.artist)
+                                artistField
                                 field("Альбом", value: track.album)
                                 field("Жанр", value: track.genre ?? "")
                                 if track.number != Int.max { field("Номер трека", value: String(track.number)) }
@@ -247,8 +265,54 @@ struct TrackDetails: View {
         }
         .padding(23)
         .frame(width: 590, height: 370)
+        .task(id: yandex.account?.uid) { await loadArtists() }
         .alert("Не удалось изменить изображение", isPresented: $artworkError) {
             Button("ОК", role: .cancel) {}
+        }
+    }
+
+    @ViewBuilder private var artistField: some View {
+        if artists.isEmpty {
+            field("Артист", value: track.artist)
+            if loadingArtists {
+                ProgressView("Загружаем артистов…").controlSize(.small)
+            } else if let artistsError {
+                Text(artistsError).font(.caption).foregroundStyle(.secondary)
+            }
+        } else {
+            HStack(alignment: .firstTextBaseline, spacing: 10) {
+                Text(artists.count == 1 ? "Артист" : "Артисты")
+                    .foregroundStyle(.secondary)
+                    .frame(width: 106, alignment: .leading)
+                VStack(alignment: .leading, spacing: 6) {
+                    ForEach(artists) { artist in
+                        Button { openArtist(artist) } label: {
+                            Label(artist.name, systemImage: "chevron.right")
+                        }
+                        .buttonStyle(.link)
+                        .help("Открыть карточку артиста")
+                    }
+                }
+            }
+            .font(.callout)
+        }
+    }
+
+    private func loadArtists() async {
+        artists = []
+        artistsError = nil
+        loadingArtists = false
+        guard let id = YandexMusic.waveID(track), let accountID = yandex.account?.uid else { return }
+        loadingArtists = true
+        defer { if !Task.isCancelled, yandex.account?.uid == accountID { loadingArtists = false } }
+        do {
+            let loaded = try await yandex.artists(forTrackID: id)
+            guard !Task.isCancelled, yandex.account?.uid == accountID else { return }
+            artists = loaded
+        } catch {
+            if !Task.isCancelled, yandex.account?.uid == accountID {
+                artistsError = "Не удалось загрузить артистов. \(error.localizedDescription)"
+            }
         }
     }
 

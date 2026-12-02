@@ -162,6 +162,27 @@ final class YandexMusic {
         return tracks
     }
 
+    func artists(forTrackID id: String) async throws -> [YandexMusicAPI.SearchArtist] {
+        guard let api else { throw YandexMusicAPI.Failure.authorization }
+        let artists = try await api.artists(forTrackID: id)
+        guard token == api.token else { throw CancellationError() }
+        return artists
+    }
+
+    func accountArtists() async throws -> [YandexMusicAPI.SearchArtist] {
+        guard let api, let account else { throw YandexMusicAPI.Failure.authorization }
+        let artists = try await api.accountArtists(account.uid)
+        guard token == api.token, account.uid == self.account?.uid else { throw CancellationError() }
+        return artists
+    }
+
+    func accountPlaylists(liked: Bool) async throws -> [YandexMusicAPI.Recommendation] {
+        guard let api, let account else { throw YandexMusicAPI.Failure.authorization }
+        let playlists = try await api.accountPlaylists(account.uid, liked: liked)
+        guard token == api.token, account.uid == self.account?.uid else { throw CancellationError() }
+        return playlists
+    }
+
     func loadFavorites(force: Bool = false) async {
         if let running = favoritesRefreshTask {
             await running.value
@@ -381,14 +402,19 @@ final class YandexMusic {
     }
 
     func playWave(using playback: Playback, mood: YandexMusicAPI.MoodWave? = nil) async throws {
-        guard let api, let account, !openingWave else { return }
+        guard account != nil, !openingWave else { return }
         openingWave = true
         defer { openingWave = false }
-        let recent = waveHistory(for: account.uid).map(\.id)
-        let session = waveSession(api: api, uid: account.uid, seed: mood?.id ?? "user:onyourwave", recent: recent)
+        let wave = try await loadWave(seed: mood?.id ?? "user:onyourwave")
+        playback.start(wave.tracks, shuffled: false, continuation: wave.continuation)
+    }
+
+    func loadWave(seed: String) async throws -> (tracks: [Track], continuation: Playback.WaveContinuation) {
+        guard let api, let account else { throw YandexMusicAPI.Failure.authorization }
+        let session = waveSession(api: api, uid: account.uid, seed: seed, recent: waveHistory(for: account.uid).map(\.id))
         let tracks = try await session.next(allowRepeats: true)
         try Task.checkCancellation()
-        playback.start(tracks, shuffled: false, continuation: session.continuation)
+        return (tracks, session.continuation)
     }
 
     func waveSource(for track: Track) async throws -> String {
@@ -404,11 +430,7 @@ final class YandexMusic {
 
     static func waveID(_ track: Track) -> String? {
         if let stream = track.stream, stream.service == .yandex { return stream.trackID }
-        let name = track.url.deletingPathExtension().lastPathComponent
-        let prefix = "yandex-"
-        guard OfflineTracks.owns(track.url), name.hasPrefix(prefix) else { return nil }
-        let id = String(name.dropFirst(prefix.count))
-        return YandexMusicAPI.isTrackID(id) ? id : nil
+        return OfflineTracks.yandexTrackID(at: track.url)
     }
 
     static func shareURL(for track: Track) -> URL? {

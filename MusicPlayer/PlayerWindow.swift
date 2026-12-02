@@ -26,6 +26,7 @@ struct PlayerWindow: View {
     let library: LibraryModel
     let playback: Playback
     let yandex: YandexMusic
+    let carouselSettings: HomeCarouselSettings
     @State private var destination: Destination = .home
     @State private var openedCollection: TrackCollection.Key?
     @State private var query = ""
@@ -45,6 +46,7 @@ struct PlayerWindow: View {
     @State private var removedTrack: Track?
     @State private var removedDownload: Track?
     @State private var showAccounts = false
+    @State private var showCarouselEditor = false
     @State private var yandexSearchResults: YandexMusicAPI.SearchResults?
     @State private var yandexSearchKey: String?
     @State private var yandexSearchError: String?
@@ -60,7 +62,7 @@ struct PlayerWindow: View {
     private let collectionSpacing: CGFloat = 18
     private let collectionPadding: CGFloat = 25
 
-    private var homeIsVisible: Bool { windowIsVisible && destination == .home && !showNowPlaying }
+    private var homeIsVisible: Bool { windowIsVisible && destination == .home && !showNowPlaying && !showCarouselEditor }
     private var allowsAudioVisualization: Bool { homeIsVisible && scenePhase == .active && !reduceMotion }
 
     var body: some View {
@@ -76,12 +78,26 @@ struct PlayerWindow: View {
         .sheet(isPresented: $showEqualizer) {
             EqualizerPanel(playback: playback, close: { showEqualizer = false })
         }
-        .sheet(item: $inspectedTrack) { track in
-            TrackDetails(original: track, library: library, playback: playback, close: { inspectedTrack = nil })
-        }
         .sheet(isPresented: $showAccounts) { MusicAccounts(yandex: yandex, playback: playback) }
-        .sheet(item: $openedRecommendation) { item in
-            recommendationSheet(item)
+        .sheet(isPresented: Binding(
+            get: { inspectedTrack != nil || openedRecommendation != nil },
+            set: { presented in
+                if !presented {
+                    inspectedTrack = nil
+                    openedRecommendation = nil
+                }
+            }
+        )) {
+            if let track = inspectedTrack {
+                TrackDetails(original: track, library: library, playback: playback,
+                             openArtist: { artist in
+                                 openArtist(artist)
+                                 inspectedTrack = nil
+                             }, close: { inspectedTrack = nil })
+                    .id(track.id)
+            } else if let item = openedRecommendation {
+                recommendationSheet(item)
+            }
         }
         .alert("Удалить скачанный трек?", isPresented: Binding(
             get: { removedDownload != nil }, set: { if !$0 { removedDownload = nil } }
@@ -115,8 +131,8 @@ struct PlayerWindow: View {
             if id == nil, showNowPlaying { presentNowPlaying(false) }
         }
         .onChange(of: yandex.account?.uid) { _, id in
+            recommendationPlayback?.cancel()
             if id == nil {
-                recommendationPlayback?.cancel()
                 recommendationRequest = nil
                 openedRecommendation = nil
             }
@@ -355,11 +371,14 @@ struct PlayerWindow: View {
         case .home:
             HomeStage(library: library, playback: playback, yandex: yandex, isVisible: homeIsVisible,
                       allowsAudioVisualization: allowsAudioVisualization,
+                      carouselSettings: carouselSettings, showCarouselEditor: $showCarouselEditor,
+                      openAccounts: { showAccounts = true },
                       playLibrary: playLibrary, expand: { presentNowPlaying(true) },
                       openQueue: openQueue, openEqualizer: { showEqualizer = true },
                       lyricsIsOpen: showLyrics, toggleLyrics: toggleLyrics,
                       playWave: { playWave() }, playMoodWave: { playWave(mood: $0) }, waveForCurrent: waveForCurrent,
                       playRecommendation: playRecommendation, openRecommendation: openRecommendation,
+                      playArtist: playArtist, openArtist: openArtist, playLocalShortcut: playLocalShortcut,
                       openPlaylist: { select(.playlist($0)) }, openFavorites: { select(.favorites) }) { track in
                 trackMenu(track)
             }
@@ -385,7 +404,13 @@ struct PlayerWindow: View {
     }
 
     private func playLibrary() {
+        recommendationPlayback?.cancel()
         playback.start(library.tracks, shuffled: true)
+    }
+
+    private func playLocalShortcut(_ tracks: [Track], shuffled: Bool) {
+        recommendationPlayback?.cancel()
+        playback.start(tracks, shuffled: shuffled)
     }
 
     private func playWave(mood: YandexMusicAPI.MoodWave? = nil) {
@@ -412,11 +437,19 @@ struct PlayerWindow: View {
     }
 
     private func playRecommendation(_ recommendation: YandexMusicAPI.Recommendation) {
+        playRemoteCollection { try await yandex.tracks(in: recommendation) }
+    }
+
+    private func playArtist(_ artist: YandexMusicAPI.SearchArtist) {
+        playRemoteCollection { try await yandex.tracks(for: artist) }
+    }
+
+    private func playRemoteCollection(_ load: @escaping () async throws -> [Track]) {
         recommendationPlayback?.cancel()
         let current = playback.current?.id
         recommendationPlayback = Task {
             do {
-                let tracks = try await yandex.tracks(in: recommendation)
+                let tracks = try await load()
                 guard !Task.isCancelled, playback.current?.id == current else { return }
                 playback.start(availableTracks(tracks), shuffled: false)
             } catch {
@@ -429,15 +462,54 @@ struct PlayerWindow: View {
         openRemoteCollection(title: recommendation.title) { try await yandex.tracks(in: recommendation) }
     }
 
+    private func openArtist(_ artist: YandexMusicAPI.SearchArtist) {
+        openRemoteCollection(title: artist.name, artist: artist, wave: true) { try await yandex.tracks(for: artist) }
+    }
+
+    private func playSearchWave(artist: YandexMusicAPI.SearchArtist) {
+        playSearchWave(seed: "artist:\(artist.id)")
+    }
+
+    private func playSearchWave(playlist: YandexMusicAPI.Recommendation) {
+        let id = playlist.playlistUuid?.uuidString.lowercased() ?? playlist.id
+        playSearchWave(seed: "playlist:\(id)", playlistFallback: playlist)
+    }
+
+    private func playSearchWave(seed: String, playlistFallback: YandexMusicAPI.Recommendation? = nil) {
+        recommendationPlayback?.cancel()
+        guard yandex.account != nil else { showAccounts = true; return }
+        let current = playback.current?.id
+        recommendationPlayback = Task {
+            do {
+                let wave = try await yandex.loadWave(seed: seed)
+                guard !Task.isCancelled, playback.current?.id == current else { return }
+                playback.start(availableTracks(wave.tracks), shuffled: false, continuation: wave.continuation)
+            } catch {
+                guard !Task.isCancelled, playback.current?.id == current else { return }
+                guard let playlistFallback else { playback.error = error.localizedDescription; return }
+                do {
+                    let tracks = availableTracks(try await yandex.tracks(in: playlistFallback))
+                    guard !Task.isCancelled, playback.current?.id == current else { return }
+                    let continuation = tracks.last.flatMap { YandexMusic.waveID($0) }
+                        .flatMap { yandex.trackWave($0, initial: tracks) }
+                    playback.start(tracks, shuffled: false, continuation: continuation)
+                } catch {
+                    if !Task.isCancelled { playback.error = error.localizedDescription }
+                }
+            }
+        }
+    }
+
     private func openAlbum(_ album: YandexMusicAPI.AccountAlbum) {
         openRemoteCollection(title: album.title, album: album, wave: true) { try await yandex.tracks(in: album) }
     }
 
     private func openRemoteCollection(title: String, album: YandexMusicAPI.AccountAlbum? = nil,
-                                      wave: Bool = false, load: @escaping () async throws -> [Track]) {
+                                      artist: YandexMusicAPI.SearchArtist? = nil, wave: Bool = false,
+                                      load: @escaping () async throws -> [Track]) {
         let request = UUID()
         recommendationRequest = request
-        openedRecommendation = RecommendationTracks(title: title, album: album, wave: wave)
+        openedRecommendation = RecommendationTracks(title: title, album: album, artist: artist, wave: wave)
         Task {
             do {
                 let tracks = try await load()
@@ -454,18 +526,28 @@ struct PlayerWindow: View {
         let id = UUID()
         let title: String
         let album: YandexMusicAPI.AccountAlbum?
+        let artist: YandexMusicAPI.SearchArtist?
         let wave: Bool
         var tracks: [Track]?
         var error: String?
     }
 
     private func recommendationSheet(_ item: RecommendationTracks) -> some View {
-        let current = openedRecommendation ?? item
+        let current = item
         return VStack(alignment: .leading, spacing: 14) {
             HStack {
+                if let artist = current.artist {
+                    Group {
+                        if let cover = artist.coverURL { ServiceArtwork(url: cover, cornerRadius: 24) }
+                        else { ArtworkView(data: nil, cornerRadius: 24, placeholderSymbol: "music.microphone") }
+                    }
+                    .frame(width: 48, height: 48)
+                }
                 Text(current.title).font(.title2.weight(.semibold))
                 Spacer()
-                if let tracks = current.tracks {
+                if let artist = current.artist {
+                    artistPlaybackMenu(artist, tracks: availableTracks(current.tracks ?? []))
+                } else if let tracks = current.tracks {
                     if let album = current.album { albumDownloadButton(album: album, tracks: tracks) }
                     playButton(availableTracks(tracks), wave: current.wave)
                 }
@@ -621,30 +703,44 @@ struct PlayerWindow: View {
 
     private var recentSearches: some View {
         let artistsByName = Dictionary(uniqueKeysWithValues: artists.map { ($0.id.artist, $0) })
+        let playlistsByID = Dictionary(uniqueKeysWithValues: library.playlists.map { ($0.id, $0) })
         let visibleHistory = library.searchHistory.filter { selection in
             switch selection {
             case .track(let id): library.byID[id] != nil
             case .artist(let name): artistsByName[name] != nil
+            case .playlist(let id): playlistsByID[id] != nil
+            case .yandexTrack, .yandexArtist, .yandexPlaylist: true
             }
         }
         return LazyVStack(alignment: .leading, spacing: 3) {
             listHeading("Недавнее")
                 .padding(.bottom, 7)
             if visibleHistory.isEmpty {
-                Text("Здесь появятся артисты и треки, которые вы открыли из поиска.")
+                Text("Здесь появятся последние пять треков, артистов и плейлистов, выбранных в поиске.")
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
             }
-            ForEach(visibleHistory, id: \.self) { selection in
+            ForEach(visibleHistory) { selection in
                 switch selection {
                 case .track(let id):
                     if let track = library.byID[id] {
-                        trackRow(track, source: library.tracks, shuffled: true, recordsSearch: true)
+                        trackRow(track, source: library.tracks, shuffled: true, searchSelection: selection)
                     }
                 case .artist(let name):
                     if let artist = artistsByName[name] {
-                        searchArtistRow(artist)
+                        searchArtistRow(artist, recent: true)
                     }
+                case .playlist(let id):
+                    if let playlist = playlistsByID[id] {
+                        searchLocalPlaylistRow(playlist, recent: true)
+                    }
+                case .yandexTrack(let track):
+                    let playable = library.offlineCopy(for: track) ?? track
+                    trackRow(playable, source: [playable], shuffled: false, searchSelection: selection)
+                case .yandexArtist(let artist):
+                    searchYandexArtistRow(artist, recent: true)
+                case .yandexPlaylist(let playlist):
+                    searchYandexPlaylistRow(playlist, recent: true)
                 }
             }
         }
@@ -658,41 +754,37 @@ struct PlayerWindow: View {
         let localIDs = Set(matchingTracks.map(\.id))
         let key = searchKey(for: term)
         let online = key != nil && key == yandexSearchKey ? yandexSearchResults : nil
-        let onlineTracks = availableTracks(online?.tracks ?? []).filter { !localIDs.contains($0.id) }
+        let onlineTracks = online?.tracks ?? []
+        let onlineByPlayableID = Dictionary(onlineTracks.map { track in
+            ((library.offlineCopy(for: track) ?? track).id, track)
+        }, uniquingKeysWith: { first, _ in first })
+        let remoteMatches = onlineTracks.filter { !localIDs.contains((library.offlineCopy(for: $0) ?? $0).id) }
+        let remoteQueue = availableTracks(remoteMatches)
         let loading = key != nil && (key != yandexSearchKey || searchingYandex)
         let error = key != nil && key == yandexSearchKey ? yandexSearchError : nil
 
         return LazyVStack(alignment: .leading, spacing: 16) {
             if !playlists.isEmpty || online?.playlists.isEmpty == false {
                 searchGroup("Плейлисты") {
-                    ForEach(playlists) { playlist in
-                        searchCollectionRow(title: playlist.name, source: "Медиатека", artwork: library.playlistCovers[playlist.id],
-                                            symbol: "music.note.list") { select(.playlist(playlist.id)) }
-                    }
-                    ForEach(online?.playlists ?? []) { playlist in
-                        searchCollectionRow(title: playlist.title, source: MusicService.yandex.name, cover: playlist.coverURL,
-                                            symbol: "music.note.list") { openRecommendation(playlist) }
-                    }
+                    ForEach(playlists) { searchLocalPlaylistRow($0) }
+                    ForEach(online?.playlists ?? []) { searchYandexPlaylistRow($0) }
                 }
             }
             if !matchingArtists.isEmpty || online?.artists.isEmpty == false {
                 searchGroup("Артисты") {
                     ForEach(matchingArtists) { searchArtistRow($0) }
-                    ForEach(online?.artists ?? []) { artist in
-                        searchCollectionRow(title: artist.name, source: MusicService.yandex.name, cover: artist.coverURL,
-                                            symbol: "music.microphone", rounded: true) {
-                            openRemoteCollection(title: artist.name, wave: true) { try await yandex.tracks(for: artist) }
-                        }
-                    }
+                    ForEach(online?.artists ?? []) { searchYandexArtistRow($0) }
                 }
             }
-            if !matchingTracks.isEmpty || !onlineTracks.isEmpty {
+            if !matchingTracks.isEmpty || !remoteMatches.isEmpty {
                 searchGroup("Треки") {
                     ForEach(matchingTracks) { track in
-                        trackRow(track, source: library.tracks, shuffled: true, recordsSearch: true)
+                        trackRow(track, source: library.tracks, shuffled: true,
+                                 searchSelection: onlineByPlayableID[track.id].map(SearchSelection.yandexTrack) ?? .track(track.id))
                     }
-                    ForEach(onlineTracks) { track in
-                        trackRow(track, source: onlineTracks, shuffled: false, recordsSearch: track.url.isFileURL)
+                    ForEach(remoteMatches) { track in
+                        trackRow(library.offlineCopy(for: track) ?? track, source: remoteQueue, shuffled: false,
+                                 searchSelection: .yandexTrack(track))
                     }
                 }
             }
@@ -714,16 +806,94 @@ struct PlayerWindow: View {
         }
     }
 
-    private func searchArtistRow(_ artist: TrackCollection) -> some View {
-        searchCollectionRow(title: artist.title, source: "Медиатека", artwork: artistArtwork(artist),
-                            symbol: "music.microphone", rounded: true) {
+    private func searchArtistRow(_ artist: TrackCollection, recent: Bool = false) -> some View {
+        searchCollectionRow(title: artist.title, source: "Артист · Медиатека", artwork: artistArtwork(artist),
+                            symbol: "music.microphone", rounded: true,
+                            actionSymbol: recent ? "play.fill" : "chevron.right") {
             library.rememberSearchSelection(.artist(artist.id.artist))
-            openedCollection = artist.id
+            if recent { playLocalShortcut(artist.tracks, shuffled: false) }
+            else { openedCollection = artist.id }
+        }
+        .contextMenu {
+            if recent {
+                Button("Открыть артиста") {
+                    library.rememberSearchSelection(.artist(artist.id.artist))
+                    openedCollection = artist.id
+                }
+            }
+        }
+    }
+
+    private func searchLocalPlaylistRow(_ playlist: Playlist, recent: Bool = false) -> some View {
+        searchCollectionRow(title: playlist.name, source: "Плейлист · Медиатека", artwork: library.playlistCovers[playlist.id],
+                            symbol: "music.note.list", actionSymbol: recent ? "play.fill" : "chevron.right") {
+            library.rememberSearchSelection(.playlist(playlist.id))
+            let tracks = playlist.trackIDs.compactMap { library.byID[$0] }
+            if recent, !tracks.isEmpty {
+                playLocalShortcut(tracks, shuffled: false)
+            } else {
+                select(.playlist(playlist.id))
+            }
+        }
+        .contextMenu {
+            if recent {
+                Button("Открыть плейлист") {
+                    library.rememberSearchSelection(.playlist(playlist.id))
+                    select(.playlist(playlist.id))
+                }
+            }
+        }
+    }
+
+    private func searchYandexPlaylistRow(_ playlist: YandexMusicAPI.Recommendation, recent: Bool = false) -> some View {
+        searchCollectionRow(title: playlist.title, source: recent ? "Волна по плейлисту" : MusicService.yandex.name,
+                            cover: playlist.coverURL, symbol: "music.note.list",
+                            actionSymbol: recent ? "waveform" : "chevron.right") {
+            library.rememberSearchSelection(.yandexPlaylist(playlist))
+            if recent { playSearchWave(playlist: playlist) }
+            else { openRecommendation(playlist) }
+        }
+        .contextMenu {
+            if recent {
+                Button("Открыть плейлист") {
+                    library.rememberSearchSelection(.yandexPlaylist(playlist))
+                    if yandex.account != nil { openRecommendation(playlist) }
+                    else { showAccounts = true }
+                }
+            }
+            Button("Волна по плейлисту", systemImage: "waveform") {
+                library.rememberSearchSelection(.yandexPlaylist(playlist))
+                playSearchWave(playlist: playlist)
+            }
+        }
+    }
+
+    private func searchYandexArtistRow(_ artist: YandexMusicAPI.SearchArtist, recent: Bool = false) -> some View {
+        searchCollectionRow(title: artist.name, source: recent ? "Волна по артисту" : MusicService.yandex.name,
+                            cover: artist.coverURL, symbol: "music.microphone", rounded: true,
+                            actionSymbol: recent ? "waveform" : "chevron.right") {
+            library.rememberSearchSelection(.yandexArtist(artist))
+            if recent { playSearchWave(artist: artist) }
+            else { openArtist(artist) }
+        }
+        .contextMenu {
+            if recent {
+                Button("Открыть артиста") {
+                    library.rememberSearchSelection(.yandexArtist(artist))
+                    if yandex.account != nil { openArtist(artist) }
+                    else { showAccounts = true }
+                }
+            }
+            Button("Волна по артисту", systemImage: "waveform") {
+                library.rememberSearchSelection(.yandexArtist(artist))
+                playSearchWave(artist: artist)
+            }
         }
     }
 
     private func searchCollectionRow(title: String, source: String, artwork: Data? = nil, cover: URL? = nil,
-                                     symbol: String, rounded: Bool = false, action: @escaping () -> Void) -> some View {
+                                     symbol: String, rounded: Bool = false, actionSymbol: String = "chevron.right",
+                                     action: @escaping () -> Void) -> some View {
         Button(action: action) {
             HStack(spacing: 12) {
                 Group {
@@ -736,7 +906,7 @@ struct PlayerWindow: View {
                     Text(source).font(.subheadline).foregroundStyle(.secondary).lineLimit(1)
                 }
                 Spacer(minLength: 8)
-                Image(systemName: "chevron.right")
+                Image(systemName: actionSymbol)
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(.secondary)
             }
@@ -1008,27 +1178,52 @@ struct PlayerWindow: View {
         Text(title).font(.headline).accessibilityAddTraits(.isHeader)
     }
 
+    private func artistPlaybackMenu(_ artist: YandexMusicAPI.SearchArtist, tracks: [Track]) -> some View {
+        Menu {
+            Button("Играть", systemImage: "play.fill") { playCollection(tracks) }
+                .disabled(tracks.isEmpty)
+            Button("Волна по артисту", systemImage: "waveform") { playSearchWave(artist: artist) }
+        } label: {
+            RoundSectionIcon(symbol: "play.fill", size: 36, prominent: true)
+        }
+        .menuStyle(.borderlessButton)
+        .menuIndicator(.hidden)
+        .fixedSize()
+        .help("Воспроизведение")
+        .accessibilityLabel("Воспроизведение")
+    }
+
     private func playButton(_ tracks: [Track], wave: Bool = false) -> some View {
         RoundSectionButton(symbol: "play.fill", title: "Играть", size: 42, prominent: true) {
-            let seed = wave ? tracks.last.flatMap { YandexMusic.waveID($0) } : nil
-            playback.start(tracks, shuffled: false,
-                           continuation: seed.flatMap { yandex.trackWave($0, initial: tracks) })
+            playCollection(tracks, wave: wave)
         }
         .disabled(tracks.isEmpty)
     }
 
+    private func playCollection(_ tracks: [Track], wave: Bool = false) {
+        recommendationPlayback?.cancel()
+        let seed = wave ? tracks.last.flatMap { YandexMusic.waveID($0) } : nil
+        playback.start(tracks, shuffled: false,
+                       continuation: seed.flatMap { yandex.trackWave($0, initial: tracks) })
+    }
+
     private func trackRow(_ track: Track, source: [Track], shuffled: Bool,
-                          playlist: UUID? = nil, recordsSearch: Bool = false, wave: Bool = true) -> some View {
+                          playlist: UUID? = nil, searchSelection: SearchSelection? = nil, wave: Bool = true) -> some View {
         TrackRow(track: track, library: library, active: playback.current?.id == track.id,
                  playing: playback.current?.id == track.id && playback.isPlaying) {
+            if searchSelection != nil, track.stream?.service == .yandex, yandex.account == nil {
+                showAccounts = true
+                return
+            }
+            recommendationPlayback?.cancel()
             let seed = wave && playlist == nil ? track.stream?.trackID : nil
             let continuation = seed.flatMap { yandex.trackWave($0, initial: [track]) }
             let queue = continuation == nil ? source : [track]
-            if playback.start(queue, at: track, shuffled: shuffled, continuation: continuation), recordsSearch {
-                library.rememberSearchSelection(.track(track.id))
+            if playback.start(queue, at: track, shuffled: shuffled, continuation: continuation), let searchSelection {
+                library.rememberSearchSelection(searchSelection)
             }
         } menu: {
-            trackMenu(track)
+            trackMenu(track, searchSelection: searchSelection)
             if let playlist {
                 Button("Переместить выше") { move(track.id, by: -1, in: playlist) }
                 Button("Переместить ниже") { move(track.id, by: 1, in: playlist) }
@@ -1045,9 +1240,13 @@ struct PlayerWindow: View {
         }
     }
 
-    @ViewBuilder private func trackMenu(_ track: Track) -> some View {
+    @ViewBuilder private func trackMenu(_ track: Track, searchSelection: SearchSelection? = nil) -> some View {
         Button("Воспроизвести далее", systemImage: "text.insert", action: { playback.playNext(track) })
         FavoriteButton(track: track, library: library, inMenu: true)
+        Button("Сведения", systemImage: "info.circle") {
+            if let searchSelection { library.rememberSearchSelection(searchSelection) }
+            inspectedTrack = track
+        }
         if let url = YandexMusic.shareURL(for: track) {
             Button("Скопировать ссылку Яндекс Музыки", systemImage: "link") {
                 let pasteboard = NSPasteboard.general
@@ -1106,7 +1305,6 @@ struct PlayerWindow: View {
             }
         }
         Divider()
-        Button("Сведения", systemImage: "info.circle") { inspectedTrack = track }
         Button("Скопировать", systemImage: "document.on.document") {
             let pasteboard = NSPasteboard.general
             pasteboard.clearContents()
@@ -1199,7 +1397,7 @@ struct PlayerWindow: View {
 }
 
 struct TrackCollection: Identifiable {
-    struct Key: Hashable {
+    struct Key: Codable, Hashable {
         let artist: String
         let album: String
     }

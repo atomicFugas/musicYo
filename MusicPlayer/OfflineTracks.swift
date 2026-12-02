@@ -13,6 +13,14 @@ enum OfflineTracks {
         url.isFileURL && url.deletingLastPathComponent().standardizedFileURL.path == folder.standardizedFileURL.path
     }
 
+    static func yandexTrackID(at url: URL) -> String? {
+        let name = url.deletingPathExtension().lastPathComponent
+        let prefix = "yandex-"
+        guard name.hasPrefix(prefix), owns(url) else { return nil }
+        let id = String(name.dropFirst(prefix.count))
+        return YandexMusicAPI.isTrackID(id) ? id : nil
+    }
+
     static func save(_ track: Track, from audioURL: URL, api: YandexMusicAPI) async throws -> Track {
         guard let stream = track.stream else { throw CocoaError(.fileWriteInvalidFileName) }
         async let cover = loadCover(stream.coverURL)

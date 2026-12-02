@@ -4,6 +4,7 @@ import SwiftUI
 @main
 struct LocalMusicApp: App {
     @State private var library = LibraryModel()
+    @State private var carouselSettings = HomeCarouselSettings()
     @State private var yandex: YandexMusic
     @State private var playback: Playback
 
@@ -33,7 +34,7 @@ struct LocalMusicApp: App {
 
     var body: some Scene {
         WindowGroup("Главная") {
-            PlayerWindow(library: library, playback: playback, yandex: yandex)
+            PlayerWindow(library: library, playback: playback, yandex: yandex, carouselSettings: carouselSettings)
                 .frame(minWidth: 780, minHeight: 530)
                 .onOpenURL { _ in }
                 .onReceive(NotificationCenter.default.publisher(for: NSApplication.willTerminateNotification)) { _ in

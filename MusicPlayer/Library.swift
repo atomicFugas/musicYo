@@ -51,9 +51,25 @@ struct Playlist: Identifiable, Codable {
     var trackIDs: [String] = []
 }
 
-enum SearchSelection: Hashable, Codable {
+enum SearchSelection: Identifiable, Codable {
     case track(String)
     case artist(String)
+    case playlist(UUID)
+    case yandexTrack(Track)
+    case yandexArtist(YandexMusicAPI.SearchArtist)
+    case yandexPlaylist(YandexMusicAPI.Recommendation)
+
+    var id: String {
+        switch self {
+        case .track(let path):
+            OfflineTracks.yandexTrackID(at: URL(fileURLWithPath: path)).map { "track:yandex:\($0)" } ?? "track:\(path)"
+        case .artist(let name): "artist:\(name)"
+        case .playlist(let id): "playlist:\(id)"
+        case .yandexTrack(let track): "track:\(track.id)"
+        case .yandexArtist(let artist): "yandex-artist:\(artist.id)"
+        case .yandexPlaylist(let playlist): "yandex-playlist:\(playlist.id)"
+        }
+    }
 }
 
 enum ArtworkTarget: Hashable, Sendable {
