@@ -8,6 +8,117 @@ enum MusicBarLayout {
     static let bottomClearance: CGFloat = height + bottomInset + 8
 }
 
+enum CompactPlayerLayout {
+    static let barHeight: CGFloat = 112
+    static let bottomInset: CGFloat = 10
+    static let bottomClearance: CGFloat = barHeight + bottomInset + 8
+}
+
+struct CompactPlayer<Actions: View>: View {
+    let playback: Playback
+    let library: LibraryModel
+    let artworkSize: CGFloat
+    let isHome: Bool
+    let openingWave: Bool
+    let playLibrary: () -> Void
+    let playWave: () -> Void
+    let openEqualizer: () -> Void
+    @ViewBuilder let trackActions: (Track) -> Actions
+    @State private var showsQueue = false
+    @State private var showsLyrics = false
+
+    var body: some View {
+        Group {
+            if isHome {
+                VStack(spacing: 10) {
+                    trackInfo.padding(.horizontal, 8)
+                    controls
+                        .padding(8)
+                        .glassEffect(.clear, in: .rect(cornerRadius: 22))
+                }
+            } else {
+                VStack(spacing: 4) {
+                    trackInfo
+                    controls
+                }
+                .padding(.horizontal, 8)
+                .frame(height: CompactPlayerLayout.barHeight)
+                .glassEffect(.clear, in: .rect(cornerRadius: 24))
+            }
+        }
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel("Компактный плеер")
+        .accessibilityIdentifier("compact.player")
+    }
+
+    private var trackInfo: some View {
+        HStack(spacing: isHome ? 16 : 9) {
+            TrackArtwork(track: playback.current, cornerRadius: isHome ? 12 : 6)
+                .frame(width: artworkSize, height: artworkSize)
+            NowPlayingTrackInfo(track: playback.current, compact: !isHome)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            if let track = playback.current {
+                if isHome { FavoriteButton(track: track, library: library) }
+                TrackActionsMenu { trackActions(track) }
+            }
+        }
+    }
+
+    private var controls: some View {
+        VStack(spacing: 4) {
+            TrackScrubber(playback: playback, expansion: 0, countersOnHover: false,
+                          glassScrubberIsEngaged: .constant(false))
+
+            HStack(spacing: 4) {
+                HStack(spacing: 3) {
+                    if isHome {
+                        PlayerIcon(symbol: "waveform", title: "Моя волна", action: playWave)
+                            .disabled(openingWave)
+                        playbackOptions
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+
+                TransportControls(playback: playback, playLibrary: playLibrary, inMusicBar: isHome && artworkSize > 104)
+                    .disabled(playback.current == nil && library.tracks.isEmpty)
+                    .fixedSize(horizontal: true, vertical: false)
+
+                HStack(spacing: 3) {
+                    PlayerIcon(symbol: "list.bullet", title: "Открыть очередь", active: showsQueue) {
+                        showsQueue.toggle()
+                    }
+                    .disabled(playback.current == nil)
+                    .popover(isPresented: $showsQueue, arrowEdge: .top) {
+                        QueuePanel(playback: playback, library: library)
+                            .frame(width: 290, height: 310)
+                    }
+                    VolumeButton(playback: playback)
+                }
+                .frame(maxWidth: .infinity, alignment: .trailing)
+            }
+        }
+    }
+
+    private var playbackOptions: some View {
+        Menu {
+            Button("Текст песни", systemImage: "quote.bubble") { showsLyrics = true }
+                .disabled(playback.current == nil)
+            Button("Эквалайзер", systemImage: "slider.vertical.3", action: openEqualizer)
+        } label: {
+            Image(systemName: "ellipsis.circle")
+                .frame(width: 25, height: 29)
+                .accessibilityLabel("Настройки воспроизведения")
+        }
+        .menuStyle(.borderlessButton)
+        .menuIndicator(.hidden)
+        .fixedSize()
+        .popover(isPresented: $showsLyrics, arrowEdge: .top) {
+            LyricsPanel(playback: playback, bottomClearance: 0, close: { showsLyrics = false })
+                .frame(width: 290, height: 335)
+        }
+    }
+}
+
 struct MusicBar<Actions: View>: View {
     let playback: Playback
     let library: LibraryModel

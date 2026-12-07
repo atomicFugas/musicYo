@@ -46,7 +46,8 @@ struct HomeStage<Actions: View>: View {
             let layout = HomeTrackLayout(width: size.width - sidebarWidth, height: size.height)
             HStack(spacing: 0) {
                 HomeCarousels(localItems: localItems, serviceItems: serviceItems, laneWidth: laneWidth,
-                              gap: carouselSpacing, isVisible: isVisible, autoScrolls: playback.isPlaying)
+                              gap: carouselSpacing, isVisible: isVisible,
+                              allowsAutoScroll: allowsAudioVisualization, playback: playback)
                     .padding(.horizontal, laneCount == 0 ? 0 : carouselPadding)
                     .frame(width: sidebarWidth)
 
@@ -388,7 +389,8 @@ private struct HomeCarousels: View {
     let laneWidth: CGFloat
     let gap: CGFloat
     let isVisible: Bool
-    let autoScrolls: Bool
+    let allowsAutoScroll: Bool
+    let playback: Playback
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var hoveredLane: Int?
     @State private var draggedLane: Int?
@@ -452,7 +454,8 @@ private struct HomeCarousels: View {
 
     private func lane(_ items: [HomeShortcut], index: Int, thumbnail: CGFloat, curveTravel: CGFloat) -> some View {
         let dimmed = hasBothLanes && activeLane != nil && activeLane != index
-        return HomeCarouselLane(items: items, laneIndex: index, isVisible: isVisible, autoScrolls: autoScrolls,
+        return HomeCarouselLane(items: items, laneIndex: index, isVisible: isVisible, playback: playback,
+                                allowsAutoScroll: allowsAutoScroll,
                                 isFocused: activeLane == index, thumbnail: thumbnail, curveTravel: curveTravel) { dragging in
             if dragging {
                 draggedLane = index
@@ -469,7 +472,8 @@ private struct HomeCarouselLane: View {
     let items: [HomeShortcut]
     let laneIndex: Int
     let isVisible: Bool
-    let autoScrolls: Bool
+    let playback: Playback
+    let allowsAutoScroll: Bool
     let isFocused: Bool
     let thumbnail: CGFloat
     let curveTravel: CGFloat
@@ -481,14 +485,14 @@ private struct HomeCarouselLane: View {
     @State private var suppressClickUntil = Date.distantPast
 
     private var speed: CGFloat {
-        guard isVisible, autoScrolls, !isFocused, !items.isEmpty else { return 0 }
+        guard isVisible, allowsAutoScroll, !isFocused, !items.isEmpty, playback.isPlaying else { return 0 }
         return laneIndex == 0 ? 26 : -30
     }
 
     var body: some View {
         let isMoving = isVisible && (motion.speed != 0 || motion.momentum != 0)
         let momentumStart = isVisible && motion.momentum != 0 ? motion.date : nil
-        let frameInterval = momentumStart == nil ? 1.0 / 30 : 1.0 / 60
+        let frameInterval = momentumStart == nil ? 1.0 / 20 : 1.0 / 60
         GeometryReader { geometry in
             let size = geometry.size
             let width = cardWidth(in: size.width)

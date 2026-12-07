@@ -8,10 +8,17 @@ struct ArtworkView: View {
     var placeholderSize: CGFloat?
     var placeholderSymbol = "music.note"
 
+    private static let images: NSCache<NSData, NSImage> = {
+        let cache = NSCache<NSData, NSImage>()
+        cache.countLimit = 64
+        cache.totalCostLimit = 16 * 1024 * 1024
+        return cache
+    }()
+
     var body: some View {
         Rectangle().fill(.clear)
             .overlay {
-                if let data, let image = NSImage(data: data) {
+                if let data, let image = Self.image(for: data) {
                     Image(nsImage: image).resizable().scaledToFill()
                 } else {
                     if let placeholderTint {
@@ -28,6 +35,17 @@ struct ArtworkView: View {
             }
             .clipShape(.rect(cornerRadius: cornerRadius))
             .accessibilityHidden(true)
+    }
+
+    private static func image(for data: Data) -> NSImage? {
+        let key = data as NSData
+        if let image = images.object(forKey: key) { return image }
+        guard let image = NSImage(data: data) else { return nil }
+        let bytes = image.representations.reduce(data.count) { count, representation in
+            count + representation.pixelsWide * representation.pixelsHigh * 4
+        }
+        images.setObject(image, forKey: key, cost: bytes)
+        return image
     }
 }
 
@@ -185,13 +203,16 @@ struct TrackDetails: View {
     let library: LibraryModel
     let playback: Playback
     let openArtist: (YandexMusicAPI.SearchArtist) -> Void
+    let openAlbum: (YandexMusicAPI.AccountAlbum) -> Void
+    let openLocalAlbum: (TrackCollection.Key) -> Void
     let close: () -> Void
     @Environment(YandexMusic.self) private var yandex
     @State private var page = Page.information
     @State private var artworkError = false
     @State private var artists: [YandexMusicAPI.SearchArtist] = []
-    @State private var loadingArtists = false
-    @State private var artistsError: String?
+    @State private var albums: [YandexMusicAPI.AccountAlbum] = []
+    @State private var loadingMetadata = false
+    @State private var metadataError: String?
 
     private var track: Track { library.byID[original.id] ?? original }
 
@@ -237,7 +258,12 @@ struct TrackDetails: View {
                             if page == .information {
                                 field("Название", value: track.title)
                                 artistField
-                                field("Альбом", value: track.album)
+                                albumField
+                                if loadingMetadata {
+                                    ProgressView("Загружаем артистов и альбомы…").controlSize(.small)
+                                } else if let metadataError {
+                                    Text(metadataError).font(.caption).foregroundStyle(.secondary)
+                                }
                                 field("Жанр", value: track.genre ?? "")
                                 if track.number != Int.max { field("Номер трека", value: String(track.number)) }
                                 field("Диск", value: String(track.disc))
@@ -265,7 +291,7 @@ struct TrackDetails: View {
         }
         .padding(23)
         .frame(width: 590, height: 370)
-        .task(id: yandex.account?.uid) { await loadArtists() }
+        .task(id: yandex.account?.uid) { await loadMetadata() }
         .alert("Не удалось изменить изображение", isPresented: $artworkError) {
             Button("ОК", role: .cancel) {}
         }
@@ -274,55 +300,84 @@ struct TrackDetails: View {
     @ViewBuilder private var artistField: some View {
         if artists.isEmpty {
             field("Артист", value: track.artist)
-            if loadingArtists {
-                ProgressView("Загружаем артистов…").controlSize(.small)
-            } else if let artistsError {
-                Text(artistsError).font(.caption).foregroundStyle(.secondary)
-            }
         } else {
-            HStack(alignment: .firstTextBaseline, spacing: 10) {
-                Text(artists.count == 1 ? "Артист" : "Артисты")
-                    .foregroundStyle(.secondary)
-                    .frame(width: 106, alignment: .leading)
+            field(artists.count == 1 ? "Артист" : "Артисты") {
                 VStack(alignment: .leading, spacing: 6) {
                     ForEach(artists) { artist in
-                        Button { openArtist(artist) } label: {
-                            Label(artist.name, systemImage: "chevron.right")
-                        }
-                        .buttonStyle(.link)
-                        .help("Открыть карточку артиста")
+                        Button(artist.name, systemImage: "chevron.right") { openArtist(artist) }
+                            .buttonStyle(.link)
+                            .help("Открыть карточку артиста")
                     }
                 }
             }
-            .font(.callout)
         }
     }
 
-    private func loadArtists() async {
+    @ViewBuilder private var albumField: some View {
+        let availableAlbums = yandex.account == nil ? [] : trackAlbums
+        if !availableAlbums.isEmpty {
+            field(availableAlbums.count == 1 ? "Альбом" : "Альбомы") {
+                VStack(alignment: .leading, spacing: 6) {
+                    ForEach(availableAlbums) { album in
+                        Button(album.title, systemImage: "chevron.right") { openAlbum(album) }
+                            .buttonStyle(.link)
+                            .help("Открыть альбом")
+                    }
+                }
+            }
+        } else if track.url.isFileURL, !track.album.isEmpty, library.byID[track.id] != nil {
+            field("Альбом") {
+                Button(track.album, systemImage: "chevron.right") {
+                    openLocalAlbum(TrackCollection.Key(artist: track.artist, album: track.album))
+                }
+                .buttonStyle(.link)
+                .help("Открыть альбом")
+            }
+        } else {
+            field("Альбом", value: track.album)
+        }
+    }
+
+    private var trackAlbums: [YandexMusicAPI.AccountAlbum] {
+        guard let id = YandexMusic.albumID(for: track), !track.album.isEmpty else { return albums }
+        let current = albums.first(where: { $0.id == id })
+            ?? YandexMusicAPI.AccountAlbum(id: id, title: track.album, artist: track.artist, coverURL: track.stream?.coverURL)
+        return [current] + albums.filter { $0.id != id }
+    }
+
+    private func loadMetadata() async {
         artists = []
-        artistsError = nil
-        loadingArtists = false
+        albums = []
+        metadataError = nil
+        loadingMetadata = false
         guard let id = YandexMusic.waveID(track), let accountID = yandex.account?.uid else { return }
-        loadingArtists = true
-        defer { if !Task.isCancelled, yandex.account?.uid == accountID { loadingArtists = false } }
+        loadingMetadata = true
+        defer { if !Task.isCancelled, yandex.account?.uid == accountID { loadingMetadata = false } }
         do {
-            let loaded = try await yandex.artists(forTrackID: id)
+            let loaded = try await yandex.metadata(forTrackID: id)
             guard !Task.isCancelled, yandex.account?.uid == accountID else { return }
-            artists = loaded
+            artists = loaded.artists
+            albums = loaded.albums
         } catch {
             if !Task.isCancelled, yandex.account?.uid == accountID {
-                artistsError = "Не удалось загрузить артистов. \(error.localizedDescription)"
+                metadataError = "Не удалось загрузить артистов и альбомы. \(error.localizedDescription)"
             }
         }
     }
 
     private func field(_ label: String, value: String) -> some View {
+        field(label) {
+            Text(value.isEmpty ? "—" : value)
+                .textSelection(.enabled)
+        }
+    }
+
+    private func field<Content: View>(_ label: String, @ViewBuilder content: () -> Content) -> some View {
         HStack(alignment: .firstTextBaseline, spacing: 10) {
             Text(label)
                 .foregroundStyle(.secondary)
                 .frame(width: 106, alignment: .leading)
-            Text(value.isEmpty ? "—" : value)
-                .textSelection(.enabled)
+            content()
                 .frame(maxWidth: .infinity, alignment: .leading)
         }
         .font(.callout)

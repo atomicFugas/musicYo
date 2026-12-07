@@ -27,6 +27,7 @@ struct PlayerWindow: View {
     let playback: Playback
     let yandex: YandexMusic
     let carouselSettings: HomeCarouselSettings
+    let prefersCompactPlayer: Bool
     @State private var destination: Destination = .home
     @State private var openedCollection: TrackCollection.Key?
     @State private var query = ""
@@ -56,21 +57,33 @@ struct PlayerWindow: View {
     @State private var recommendationPlayback: Task<Void, Never>?
     @State private var albumDownloads: [Int: Int] = [:]
     @State private var windowIsVisible = false
+    @State private var windowIsKey = false
+    @State private var windowIsCompact = false
+    @State private var regularColumns = NavigationSplitViewVisibility.automatic
     @State private var audioAnalysisID = UUID()
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.scenePhase) private var scenePhase
     private let collectionSpacing: CGFloat = 18
     private let collectionPadding: CGFloat = 25
+    private var playerBottomClearance: CGFloat {
+        windowIsCompact ? CompactPlayerLayout.bottomClearance : MusicBarLayout.bottomClearance
+    }
 
     private var homeIsVisible: Bool { windowIsVisible && destination == .home && !showNowPlaying && !showCarouselEditor }
-    private var allowsAudioVisualization: Bool { homeIsVisible && scenePhase == .active && !reduceMotion }
+    private var allowsAudioVisualization: Bool {
+        homeIsVisible && windowIsKey && !windowIsCompact && !prefersCompactPlayer && scenePhase == .active && !reduceMotion
+            && !showEqualizer && !showAccounts && inspectedTrack == nil && openedRecommendation == nil
+    }
 
     var body: some View {
-        browser
+        responsiveBrowser
         .background(PlayerWindowObserver(onMinimize: {
             showQueue = false
             showNowPlaying = false
-        }, onVisibilityChange: { windowIsVisible = $0 }, onPlaybackKey: handlePlaybackKey))
+        }, onVisibilityChange: { visible, key in
+            windowIsVisible = visible
+            windowIsKey = key
+        }, onPlaybackKey: handlePlaybackKey))
         .onChange(of: allowsAudioVisualization, initial: true) { _, enabled in
             playback.setAudioAnalysis(enabled, for: audioAnalysisID)
         }
@@ -92,6 +105,14 @@ struct PlayerWindow: View {
                 TrackDetails(original: track, library: library, playback: playback,
                              openArtist: { artist in
                                  openArtist(artist)
+                                 inspectedTrack = nil
+                             }, openAlbum: { album in
+                                 openAlbum(album)
+                                 inspectedTrack = nil
+                             }, openLocalAlbum: { key in
+                                 select(.albums)
+                                 openedCollection = key
+                                 openedRecommendation = nil
                                  inspectedTrack = nil
                              }, close: { inspectedTrack = nil })
                     .id(track.id)
@@ -188,18 +209,22 @@ struct PlayerWindow: View {
         }
     }
 
-    private var browser: some View {
-        NavigationSplitView {
-            sidebar
-                .navigationSplitViewColumnWidth(min: 190, ideal: 205, max: 255)
-        } detail: {
-            PlayerDetailMotion(expansion: showNowPlaying ? 1 : 0, queueReveal: showQueue ? 1 : 0,
-                               lyricsReveal: showLyrics ? 1 : 0, lyricsIsOpen: showLyrics) { expansion, queueReveal, lyricsReveal in
-                playerDetail(expansion: expansion, queueReveal: queueReveal, lyricsReveal: lyricsReveal)
-            }
-            .navigationTitle(destination.title)
-            .toolbar(removing: destination == .search ? .title : nil)
-            .toolbarBackgroundVisibility(.hidden, for: .windowToolbar)
+    private var responsiveBrowser: some View {
+        GeometryReader { window in
+            let compact = prefersCompactPlayer || window.size.width < 760 || window.size.height < 500
+            browser
+                .task(id: compact) {
+                    // Let AppKit finish laying out the resized window before changing its sidebar.
+                    await Task.yield()
+                    guard !Task.isCancelled, windowIsCompact != compact else { return }
+                    windowIsCompact = compact
+                    if compact {
+                        showNowPlaying = false
+                        showQueue = false
+                        showLyrics = false
+                        glassScrubberIsEngaged = false
+                    }
+                }
         }
         .task {
             guard !didScan else { return }
@@ -246,6 +271,103 @@ struct PlayerWindow: View {
         } message: {
             Text(libraryEditError ?? "")
         }
+    }
+
+    private var browser: some View {
+        NavigationSplitView(columnVisibility: Binding(
+            get: { windowIsCompact ? .detailOnly : regularColumns },
+            set: { if !windowIsCompact { regularColumns = $0 } }
+        )) {
+            sidebar
+                .navigationSplitViewColumnWidth(min: 190, ideal: 205, max: 255)
+                .toolbar(removing: windowIsCompact ? .sidebarToggle : nil)
+        } detail: {
+            Group {
+                if windowIsCompact {
+                    GeometryReader { detail in compactBrowser(size: detail.size) }
+                } else {
+                    PlayerDetailMotion(expansion: showNowPlaying ? 1 : 0, queueReveal: showQueue ? 1 : 0,
+                                       lyricsReveal: showLyrics ? 1 : 0, lyricsIsOpen: showLyrics) { expansion, queueReveal, lyricsReveal in
+                        playerDetail(expansion: expansion, queueReveal: queueReveal, lyricsReveal: lyricsReveal)
+                    }
+                }
+            }
+            .navigationTitle(destination.title)
+            .toolbar(removing: destination == .search ? .title : nil)
+            .toolbarBackgroundVisibility(.hidden, for: .windowToolbar)
+        }
+    }
+
+    private func compactBrowser(size: CGSize) -> some View {
+        let isHome = destination == .home
+        let artworkSize = isHome ? min(156, size.width * 0.30, size.height * 0.36) : 34
+        let columns = max(1, Int((size.width - 2 * collectionPadding + collectionSpacing) / 160))
+        let player = CompactPlayer(playback: playback, library: library, artworkSize: artworkSize,
+                                   isHome: isHome, openingWave: yandex.openingWave,
+                                   playLibrary: playLibrary, playWave: { playWave() },
+                                   openEqualizer: { showEqualizer = true }) { track in
+            trackMenu(track)
+        }
+        .frame(maxWidth: 540)
+        .padding(.horizontal, 12)
+
+        return VStack(spacing: 0) {
+            compactNavigation
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, 16)
+                .padding(.vertical, 7)
+            if isHome {
+                Spacer(minLength: 0)
+                player
+                Spacer(minLength: 0)
+            } else {
+                content(collectionColumns: columns)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .clipped()
+                    .overlay(alignment: .bottom) {
+                        Rectangle()
+                            .fill(.background)
+                            .frame(height: CompactPlayerLayout.bottomClearance + 24)
+                            .mask {
+                                LinearGradient(stops: [
+                                    .init(color: .clear, location: 0),
+                                    .init(color: .black.opacity(0.90), location: 0.30),
+                                    .init(color: .black, location: 1)
+                                ], startPoint: .top, endPoint: .bottom)
+                            }
+                            .allowsHitTesting(false)
+                            .accessibilityHidden(true)
+                    }
+                    .overlay(alignment: .bottom) {
+                        player.padding(.bottom, CompactPlayerLayout.bottomInset)
+                    }
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(.background)
+    }
+
+    private var compactNavigation: some View {
+        Menu {
+            Button("Главная", systemImage: "house") { select(.home) }
+            Button("Поиск", systemImage: "magnifyingglass") { select(.search) }
+            Divider()
+            Button("Песни", systemImage: "music.note") { select(.songs) }
+            Button("Избранное", systemImage: "star") { select(.favorites) }
+            Button("Артисты", systemImage: "music.microphone") { select(.artists) }
+            Button("Альбомы", systemImage: "square.stack") { select(.albums) }
+            if !library.playlists.isEmpty {
+                Divider()
+                ForEach(library.playlists) { playlist in
+                    Button(playlist.name, systemImage: "music.note.list") { select(.playlist(playlist.id)) }
+                }
+            }
+            Button("Новый плейлист…", systemImage: "text.badge.plus") { askName(.create(nil)) }
+        } label: {
+            Label("Медиатека", systemImage: "sidebar.left")
+        }
+        .fixedSize()
+        .accessibilityIdentifier("compact.library")
     }
 
     private func playerDetail(expansion: CGFloat, queueReveal: CGFloat, lyricsReveal: CGFloat) -> some View {
@@ -670,7 +792,7 @@ struct PlayerWindow: View {
                 }
             }
             .defaultScrollAnchor(.top, for: .sizeChanges)
-            .contentMargins(.bottom, MusicBarLayout.bottomClearance, for: .scrollContent)
+            .contentMargins(.bottom, playerBottomClearance, for: .scrollContent)
         }
         .padding(.horizontal, collectionPadding)
         .padding(.top, 14)
@@ -1001,7 +1123,7 @@ struct PlayerWindow: View {
             .padding(.horizontal, collectionPadding)
             .padding(.vertical, 14)
         }
-        .contentMargins(.bottom, MusicBarLayout.bottomClearance, for: .scrollContent)
+        .contentMargins(.bottom, playerBottomClearance, for: .scrollContent)
     }
 
     @ViewBuilder private func collectionPage(artists isArtist: Bool, columnCount: Int) -> some View {
@@ -1036,7 +1158,7 @@ struct PlayerWindow: View {
                 .padding(.horizontal, collectionPadding)
                 .padding(.vertical, 14)
             }
-            .contentMargins(.bottom, MusicBarLayout.bottomClearance, for: .scrollContent)
+            .contentMargins(.bottom, playerBottomClearance, for: .scrollContent)
             .task(id: isArtist ? nil : yandex.account?.uid) {
                 if !isArtist { await yandex.loadAlbums() }
             }
@@ -1430,7 +1552,7 @@ struct TrackCollection: Identifiable {
 
 private struct PlayerWindowObserver: NSViewRepresentable {
     let onMinimize: () -> Void
-    let onVisibilityChange: (Bool) -> Void
+    let onVisibilityChange: (Bool, Bool) -> Void
     let onPlaybackKey: (NSEvent) -> Bool
 
     func makeNSView(context: Context) -> ObserverView {
@@ -1451,7 +1573,7 @@ private struct PlayerWindowObserver: NSViewRepresentable {
 
     final class ObserverView: NSView {
         var onMinimize: (() -> Void)?
-        var onVisibilityChange: ((Bool) -> Void)?
+        var onVisibilityChange: ((Bool, Bool) -> Void)?
         var onPlaybackKey: ((NSEvent) -> Bool)?
         private var keyMonitor: Any?
         private var isMiniaturizing = false
@@ -1467,8 +1589,10 @@ private struct PlayerWindowObserver: NSViewRepresentable {
                                    name: NSWindow.willMiniaturizeNotification, object: newWindow)
                 center.addObserver(self, selector: #selector(didRestore),
                                    name: NSWindow.didDeminiaturizeNotification, object: newWindow)
-                center.addObserver(self, selector: #selector(occlusionChanged),
-                                   name: NSWindow.didChangeOcclusionStateNotification, object: newWindow)
+                for event in [NSWindow.didChangeOcclusionStateNotification,
+                              NSWindow.didBecomeKeyNotification, NSWindow.didResignKeyNotification] {
+                    center.addObserver(self, selector: #selector(windowStateChanged), name: event, object: newWindow)
+                }
             }
             super.viewWillMove(toWindow: newWindow)
         }
@@ -1507,7 +1631,7 @@ private struct PlayerWindowObserver: NSViewRepresentable {
             reportVisibility()
         }
 
-        @objc private func occlusionChanged(_ notification: Notification) {
+        @objc private func windowStateChanged(_ notification: Notification) {
             reportVisibility()
         }
 
@@ -1515,7 +1639,7 @@ private struct PlayerWindowObserver: NSViewRepresentable {
             let visible = window.map {
                 !isMiniaturizing && !$0.isMiniaturized && $0.occlusionState.contains(.visible)
             } ?? false
-            onVisibilityChange?(visible)
+            onVisibilityChange?(visible, window?.isKeyWindow == true)
         }
     }
 }

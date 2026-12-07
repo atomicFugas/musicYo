@@ -7,6 +7,7 @@ struct LocalMusicApp: App {
     @State private var carouselSettings = HomeCarouselSettings()
     @State private var yandex: YandexMusic
     @State private var playback: Playback
+    @AppStorage("compactPlayer") private var compactPlayer = false
 
     init() {
         let player = Playback()
@@ -34,8 +35,9 @@ struct LocalMusicApp: App {
 
     var body: some Scene {
         WindowGroup("Главная") {
-            PlayerWindow(library: library, playback: playback, yandex: yandex, carouselSettings: carouselSettings)
-                .frame(minWidth: 780, minHeight: 530)
+            PlayerWindow(library: library, playback: playback, yandex: yandex, carouselSettings: carouselSettings,
+                         prefersCompactPlayer: compactPlayer)
+                .frame(minWidth: 320, minHeight: 235)
                 .onOpenURL { _ in }
                 .onReceive(NotificationCenter.default.publisher(for: NSApplication.willTerminateNotification)) { _ in
                     NowPlayingSnapshot.publish(nil)
@@ -44,6 +46,9 @@ struct LocalMusicApp: App {
         .windowResizability(.contentMinSize)
         .defaultSize(width: 1100, height: 720)
         .commands {
+            CommandGroup(after: .toolbar) {
+                Toggle("Компактный плеер", isOn: $compactPlayer)
+            }
             CommandMenu("Воспроизведение") {
                 Button(playback.isPlaying ? "Пауза" : "Воспроизвести") {
                     playback.playOrPauseLibrary(library.tracks)

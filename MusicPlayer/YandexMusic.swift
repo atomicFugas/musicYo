@@ -7,6 +7,7 @@ import Security
 final class YandexMusic {
     private static let accountKey = "yandexMusicAccount"
     @ObservationIgnored private var token: String?
+    @ObservationIgnored private var accountWasChanged = false
     private(set) var account: YandexMusicAPI.Account?
     private(set) var connecting = false
     private(set) var recommendations: [YandexMusicAPI.Recommendation] = []
@@ -38,11 +39,16 @@ final class YandexMusic {
     var accountError: String?
 
     init() {
-        token = try? Self.readToken()
-        if token != nil, let data = UserDefaults.standard.data(forKey: Self.accountKey) {
-            account = try? JSONDecoder().decode(YandexMusicAPI.Account.self, from: data)
-            loadSavedTracks()
-            loadFavoriteCache()
+        Task { [weak self] in
+            // The keychain can ask the user to approve access after an app update.
+            let storedToken = await Task.detached(priority: .userInitiated) { try? Self.readToken() }.value
+            guard let self, let storedToken, !accountWasChanged else { return }
+            token = storedToken
+            if let data = UserDefaults.standard.data(forKey: Self.accountKey) {
+                account = try? JSONDecoder().decode(YandexMusicAPI.Account.self, from: data)
+                loadSavedTracks()
+                loadFavoriteCache()
+            }
         }
     }
 
@@ -63,6 +69,7 @@ final class YandexMusic {
             let verified = try await YandexMusicAPI(token: candidate).account()
             try Task.checkCancellation()
             try Self.writeToken(candidate)
+            accountWasChanged = true
             token = candidate
             if account?.uid != verified.uid {
                 albums = []
@@ -101,6 +108,7 @@ final class YandexMusic {
 
     func disconnect() throws {
         try Self.writeToken(nil)
+        accountWasChanged = true
         token = nil
         account = nil
         recommendations = []
@@ -162,11 +170,12 @@ final class YandexMusic {
         return tracks
     }
 
-    func artists(forTrackID id: String) async throws -> [YandexMusicAPI.SearchArtist] {
+    func metadata(forTrackID id: String) async throws
+        -> (artists: [YandexMusicAPI.SearchArtist], albums: [YandexMusicAPI.AccountAlbum]) {
         guard let api else { throw YandexMusicAPI.Failure.authorization }
-        let artists = try await api.artists(forTrackID: id)
+        let metadata = try await api.metadata(forTrackID: id)
         guard token == api.token else { throw CancellationError() }
-        return artists
+        return metadata
     }
 
     func accountArtists() async throws -> [YandexMusicAPI.SearchArtist] {
@@ -435,12 +444,14 @@ final class YandexMusic {
 
     static func shareURL(for track: Track) -> URL? {
         guard let id = waveID(track), YandexMusicAPI.isTrackID(id) else { return nil }
+        return YandexMusicAPI.trackPageURL(id, albumID: albumID(for: track))
+    }
+
+    static func albumID(for track: Track) -> Int? {
         let path = track.url.pathComponents
-        if track.stream?.service == .yandex, path.count == 5, path[1] == "album",
-           let albumID = Int(path[2]), albumID > 0, path[3] == "track", path[4] == id {
-            return YandexMusicAPI.trackPageURL(id, albumID: albumID)
-        }
-        return YandexMusicAPI.trackPageURL(id)
+        guard track.stream?.service == .yandex, path.count == 5, path[1] == "album",
+              let id = Int(path[2]), id > 0, path[3] == "track", path[4] == track.stream?.trackID else { return nil }
+        return id
     }
 
     func trackWave(_ seed: String, initial: [Track]) -> Playback.WaveContinuation? {
@@ -523,13 +534,13 @@ final class YandexMusic {
         return text
     }
 
-    private static let keychainQuery: [String: String] = [
+    private nonisolated static let keychainQuery: [String: String] = [
         kSecClass as String: kSecClassGenericPassword as String,
         kSecAttrService as String: "dev.localmusic.player.accounts",
         kSecAttrAccount as String: "yandex"
     ]
 
-    private static func readToken() throws -> String? {
+    private nonisolated static func readToken() throws -> String? {
         var query: [String: Any] = keychainQuery
         query[kSecReturnData as String] = true
         query[kSecMatchLimit as String] = kSecMatchLimitOne

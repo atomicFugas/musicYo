@@ -339,6 +339,7 @@ final class Playback {
     }
     private(set) var elapsed: Double = 0
     private(set) var duration: Double = 0
+    private(set) var isLoadingArtwork = false
     var shuffle: Bool { queue.shuffle }
     var queuedTracks: [Track] { queue.tracks }
     var hasNext: Bool { nextTrack() != nil || continueQueue != nil }
@@ -961,12 +962,16 @@ final class Playback {
         stopStream()
         fade = nil
         meter.reset()
+        isLoadingArtwork = track.artwork == nil && reference.coverURL != nil
         current = track
         elapsed = max(0, min(time, track.duration))
         duration = track.duration
         isPlaying = autoplay
         let generation = streamGeneration
         streamTask = Task { [weak self] in
+            defer {
+                if let self, self.streamGeneration == generation { self.isLoadingArtwork = false }
+            }
             do {
                 guard let resolveStream = self?.resolveStream else { throw YandexMusicAPI.Failure.authorization }
                 let url = try await resolveStream(reference)
@@ -1045,6 +1050,7 @@ final class Playback {
 
     private func stopStream() {
         streamGeneration = UUID()
+        isLoadingArtwork = false
         streamTap?.meter.setEnabled(false)
         streamTap = nil
         streamTask?.cancel()

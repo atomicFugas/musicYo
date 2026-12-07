@@ -310,12 +310,20 @@ struct YandexMusicAPI: Sendable {
         return unique(page.tracks.compactMap(\.localMusicTrack))
     }
 
-    func artists(forTrackID id: String) async throws -> [SearchArtist] {
+    func metadata(forTrackID id: String) async throws -> (artists: [SearchArtist], albums: [AccountAlbum]) {
         guard Self.isTrackID(id) else { throw Failure.invalidResponse }
         let tracks: [ServiceTrack] = try await request("tracks/\(id)")
-        var seen = Set<String>()
-        return (tracks.first { $0.id?.value == id }?.artists ?? [])
-            .compactMap(\.searchArtist).filter { seen.insert($0.id).inserted }
+        guard let track = tracks.first(where: { $0.id?.value == id }) else { return ([], []) }
+        var artistIDs = Set<String>()
+        let artists = (track.artists ?? []).compactMap(\.searchArtist).filter { artistIDs.insert($0.id).inserted }
+        var albumIDs = Set<Int>()
+        let artistName = (track.artists ?? []).compactMap(\.name).joined(separator: ", ")
+        let albums = (track.albums ?? []).compactMap { album -> AccountAlbum? in
+            guard let id = album.id, id > 0, let title = album.title, !title.isEmpty,
+                  albumIDs.insert(id).inserted else { return nil }
+            return AccountAlbum(id: id, title: title, artist: artistName, coverURL: Self.coverURL(album.coverUri))
+        }
+        return (artists, albums)
     }
 
     private struct SearchResponse: Decodable {
