@@ -398,9 +398,12 @@ final class YandexMusic {
         return tracks
     }
 
-    func audioURL(for stream: MusicStream) async throws -> URL {
+    func audioURL(for stream: MusicStream, quality: YandexPlaybackQuality) async throws -> URL {
         guard let api else { throw YandexMusicAPI.Failure.authorization }
-        return try await api.audioURL(stream)
+        let url = try await api.audioURL(stream, quality: quality)
+        try Task.checkCancellation()
+        guard token == api.token else { throw CancellationError() }
+        return url
     }
 
     func lyrics(for trackID: String) async throws -> String? {

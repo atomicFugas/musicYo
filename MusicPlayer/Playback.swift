@@ -290,6 +290,7 @@ final class Playback {
     private var streamStatus: NSKeyValueObservation?
     private var streamEnd: NSObjectProtocol?
     private var streamGeneration = UUID()
+    private var streamSeek: (id: UUID, position: Double)?
     struct WaveContinuation {
         enum Reaction: String {
             case like, unlike, dislike, undislike
@@ -312,7 +313,7 @@ final class Playback {
     private var waveListening: WaveListening?
     private var waveTrackEnded = false
     private var continuationTask: Task<Void, Never>?
-    var resolveStream: ((MusicStream) async throws -> URL)?
+    var resolveStream: ((MusicStream, YandexPlaybackQuality) async throws -> URL)?
     var localCopy: ((Track) -> Track?)?
     private var queue = PlaybackQueue() {
         didSet { scheduleSystemMediaUpdate() }
@@ -358,6 +359,19 @@ final class Playback {
         }
     }
     var error: String?
+    private static let qualityKey = "yandexPlaybackQuality"
+    private(set) var yandexQuality = UserDefaults.standard.string(forKey: qualityKey)
+        .flatMap(YandexPlaybackQuality.init(rawValue:)) ?? .best
+
+    func setYandexQuality(_ quality: YandexPlaybackQuality) {
+        guard yandexQuality != quality else { return }
+        yandexQuality = quality
+        UserDefaults.standard.set(quality.rawValue, forKey: Self.qualityKey)
+        guard let current, let stream = current.stream, stream.service == .yandex,
+              streamPlayer.currentItem != nil || streamTask != nil else { return }
+        loadStream(current, reference: stream, at: streamPosition(), autoplay: isPlaying)
+    }
+
     var crossfade = UserDefaults.standard.bool(forKey: "crossfade") {
         didSet {
             UserDefaults.standard.set(crossfade, forKey: "crossfade")
@@ -644,7 +658,7 @@ final class Playback {
         waveListening?.position = max(0, min(time, duration))
         if current.stream != nil, streamPlayer.currentItem?.status == .readyToPlay {
             elapsed = max(0, min(time, duration))
-            streamPlayer.seek(to: CMTime(seconds: elapsed, preferredTimescale: 600))
+            seekStream(to: elapsed)
             scheduleSystemMediaUpdate()
             return
         }
@@ -955,6 +969,7 @@ final class Playback {
     }
 
     private func loadStream(_ track: Track, reference: MusicStream, at time: Double, autoplay: Bool) {
+        let knownDuration = current?.id == track.id && duration > 0 ? duration : track.duration
         stopClock()
         stopDeck(0)
         stopDeck(1)
@@ -964,17 +979,18 @@ final class Playback {
         meter.reset()
         isLoadingArtwork = track.artwork == nil && reference.coverURL != nil
         current = track
-        elapsed = max(0, min(time, track.duration))
-        duration = track.duration
+        elapsed = max(0, knownDuration > 0 ? min(time, knownDuration) : time)
+        duration = knownDuration
         isPlaying = autoplay
         let generation = streamGeneration
+        let quality = yandexQuality
         streamTask = Task { [weak self] in
             defer {
                 if let self, self.streamGeneration == generation { self.isLoadingArtwork = false }
             }
             do {
                 guard let resolveStream = self?.resolveStream else { throw YandexMusicAPI.Failure.authorization }
-                let url = try await resolveStream(reference)
+                let url = try await resolveStream(reference, quality)
                 try Task.checkCancellation()
                 let asset = AVURLAsset(url: url)
                 let audioTrack = try? await asset.loadTracks(withMediaType: .audio).first
@@ -999,12 +1015,11 @@ final class Playback {
                 }
                 streamPlayer.replaceCurrentItem(with: item)
                 updateAudioAnalysis()
-                if elapsed > 0 {
-                    streamPlayer.seek(to: CMTime(seconds: elapsed, preferredTimescale: 600)) { _ in }
-                }
+                if elapsed > 0 { seekStream(to: elapsed) }
                 observeStream(item, generation: generation)
                 if isPlaying { streamPlayer.play(); startClock() }
-                if let coverURL = reference.coverURL, let artwork = try? await YandexMusicAPI.artwork(coverURL),
+                if track.artwork == nil, let coverURL = reference.coverURL,
+                   let artwork = try? await YandexMusicAPI.artwork(coverURL),
                    streamGeneration == generation { current?.artwork = artwork }
             } catch {
                 guard !Task.isCancelled, let self else { return }
@@ -1043,13 +1058,28 @@ final class Playback {
         error = message
     }
 
+    private func seekStream(to position: Double) {
+        let id = UUID()
+        streamSeek = (id, position)
+        streamPlayer.seek(to: CMTime(seconds: position, preferredTimescale: 600),
+                          toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] _ in
+            Task { @MainActor in
+                guard let self, self.streamSeek?.id == id else { return }
+                self.streamSeek = nil
+            }
+        }
+    }
+
     private func streamPosition() -> Double {
+        if let streamSeek { return streamSeek.position }
+        guard streamPlayer.currentItem?.status == .readyToPlay else { return elapsed }
         let position = streamPlayer.currentTime().seconds
-        return streamPlayer.currentItem != nil && position.isFinite ? position : elapsed
+        return position.isFinite ? position : elapsed
     }
 
     private func stopStream() {
         streamGeneration = UUID()
+        streamSeek = nil
         isLoadingArtwork = false
         streamTap?.meter.setEnabled(false)
         streamTap = nil

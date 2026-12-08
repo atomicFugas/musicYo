@@ -19,7 +19,7 @@ struct HomeWaveUniforms {
 };
 
 static float2 waveDrift(float time, float phase) {
-    return float2(cos(time + phase), sin(time * 0.82 + phase)) * 0.10;
+    return float2(cos(time + phase), sin(time * 0.82 + phase)) * 0.075;
 }
 
 vertex HomeWaveVertex homeWaveVertex(uint id [[vertex_id]],
@@ -36,27 +36,21 @@ vertex HomeWaveVertex homeWaveVertex(uint id [[vertex_id]],
     };
 }
 
-static float hashCell(float3 cell) {
-    cell = fract(cell * float3(0.1031, 0.1030, 0.0973));
+static float hashCell(float2 point) {
+    float3 cell = fract(point.xyx * float3(0.1031, 0.1030, 0.0973));
     cell += dot(cell, cell.yxz + 19.19);
     return fract((cell.x + cell.y) * cell.z);
 }
 
-static float valueNoise(float3 point) {
-    float3 cell = floor(point);
-    float3 fraction = fract(point);
-    float3 t = fraction * fraction * (3.0 - 2.0 * fraction);
-    float lower = mix(
-        mix(hashCell(cell), hashCell(cell + float3(1, 0, 0)), t.x),
-        mix(hashCell(cell + float3(0, 1, 0)), hashCell(cell + float3(1, 1, 0)), t.x),
+static float valueNoise(float2 point) {
+    float2 cell = floor(point);
+    float2 fraction = fract(point);
+    float2 t = fraction * fraction * (3.0 - 2.0 * fraction);
+    return 2.0 * mix(
+        mix(hashCell(cell), hashCell(cell + float2(1, 0)), t.x),
+        mix(hashCell(cell + float2(0, 1)), hashCell(cell + float2(1, 1)), t.x),
         t.y
-    );
-    float upper = mix(
-        mix(hashCell(cell + float3(0, 0, 1)), hashCell(cell + float3(1, 0, 1)), t.x),
-        mix(hashCell(cell + float3(0, 1, 1)), hashCell(cell + float3(1, 1, 1)), t.x),
-        t.y
-    );
-    return mix(lower, upper, t.z) * 2.0 - 1.0;
+    ) - 1.0;
 }
 
 static float2 complexProduct(float2 a, float2 b) {
@@ -101,23 +95,24 @@ fragment half4 homeWaveFragment(HomeWaveVertex in [[stage_in]],
     float3 highlight = state.highlight.xyz;
     float3 accent = state.accent.xyz;
 
-    // Share one noise field across the overlapping layers to keep pixel work low.
-    float noise = valueNoise(float3(p * 0.98, state.motion.x * 0.58));
+    // Move one shared noise field so the shape keeps changing even on steady notes.
+    float noise = valueNoise(p * 0.98 + in.contourAxis * 0.63);
     float3 lobes = contourWaves(p / max(distance, 0.001), in.contourAxis);
-    float3 bends = lobes * state.shape.xyz * float3(0.48, 0.43, 0.33);
+    float3 bends = lobes * (float3(0.06, 0.05, 0.04) + state.shape.xyz * float3(0.45, 0.40, 0.31));
     bends -= max(bends, float3(0.0)) * 0.34;
     float contour = clamp(bends.x + bends.y + bends.z, -0.64, 0.40);
     float halo = 1.0 - smoothstep(0.55, 2.20, distance - contour);
     float alpha = halo * mix(0.16, 0.28, dark);
     float4 color = float4(accent * alpha, alpha);
 
-    float3 radii = float3(1.48, 1.24, 1.01) + 0.29 * noise + state.shape.w + contour * 0.76 + bends * 0.24;
+    // A common contour keeps the layers together while each band can pull its own edge.
+    float3 radii = float3(1.47, 1.29, 1.10) + 0.25 * noise + state.shape.w + contour * 0.79 + bends * 0.31;
     color = composite(color, waveLayer(p - in.driftOuter, radii.x, 0.52, p.x + 0.30 * noise,
                                       base, highlight, mix(0.45, 0.55, dark), brightness.x));
     color = composite(color, waveLayer(p - in.driftMiddle, radii.y, 0.46, dot(p, float2(0.81, -0.58)) - 0.30 * noise,
                                       accent, highlight, 0.50, brightness.y));
-    color = composite(color, waveLayer(p - in.driftInner, radii.z, 0.43, p.y + 0.26 * noise,
-                                      accent, base, 0.44, brightness.z));
+    color = composite(color, waveLayer(p - in.driftInner, radii.z, 0.39, p.y + 0.26 * noise,
+                                      accent, highlight, 0.48, brightness.z));
 
     float edge = 1.0 - smoothstep(2.12, 2.52, distance);
     return half4(color * edge);

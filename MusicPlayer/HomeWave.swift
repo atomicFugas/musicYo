@@ -16,6 +16,7 @@ struct HomeLightField: View {
     let centerX: CGFloat
     let radius: CGFloat
     let artworkCenterLift: CGFloat
+    var showsWave = true
 
     @Environment(\.colorScheme) private var colorScheme
     @State private var artworkPalette: WavePalette?
@@ -38,7 +39,7 @@ struct HomeLightField: View {
                            startRadius: 0, endRadius: max(1, radius * 3.1))
                 .animation(allowsAnimation ? .easeInOut(duration: 0.55) : nil, value: artworkPalette?.background)
                 .overlay {
-                    if hasTrack {
+                    if hasTrack && showsWave {
                         effect(palette: palette, isDark: isDark)
                             .frame(width: radius * 4.8, height: radius * 4.8)
                             .position(center)
@@ -246,7 +247,7 @@ private struct WaveMetalView: NSViewRepresentable {
             let brightness = simd_min(bands * 2.35 + SIMD3(repeating: Float(spectrum.beat) * 0.38), .one)
             let peak = simd_reduce_max(bands)
             let relative = bands / max(0.025, peak)
-            let deformation = relative * relative * min(1, peak * 3.4)
+            let deformation = relative * min(1, peak * 3.4)
             let expansion = Float(spectrum.bass) * 0.13 + Float(spectrum.beat) * 0.045
             shape += (SIMD4(deformation, expansion) - shape) * (1 - exp(-delta / 0.22))
             for band in 0..<3 {

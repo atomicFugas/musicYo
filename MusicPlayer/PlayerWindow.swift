@@ -231,9 +231,9 @@ struct PlayerWindow: View {
             didScan = true
             playback.autoplayTracks = { [weak library] in library?.tracks ?? [] }
             playback.localCopy = { [weak library] in library?.offlineCopy(for: $0) }
-            playback.resolveStream = { [weak yandex] stream in
+            playback.resolveStream = { [weak yandex] stream, quality in
                 guard let yandex else { throw YandexMusicAPI.Failure.authorization }
-                return try await yandex.audioURL(for: stream)
+                return try await yandex.audioURL(for: stream, quality: quality)
             }
             library.refresh()
         }
@@ -344,7 +344,16 @@ struct PlayerWindow: View {
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(.background)
+        .background {
+            if isHome {
+                HomeLightField(playback: playback, allowsAnimation: false, centerX: 0.5,
+                               radius: artworkSize, artworkCenterLift: artworkSize * 0.25, showsWave: false)
+                    .accessibilityHidden(true)
+                    .allowsHitTesting(false)
+            } else {
+                Rectangle().fill(.background)
+            }
+        }
     }
 
     private var compactNavigation: some View {

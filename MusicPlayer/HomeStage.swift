@@ -193,6 +193,7 @@ struct HomeStage<Actions: View>: View {
                            active: playback.equalizerEnabled, action: openEqualizer)
                 VolumeButton(playback: playback, arrowEdge: .bottom)
             }
+            PlaybackQualityMenu(playback: playback)
             PlayerIcon(symbol: "rectangle.3.group", title: "Редактор каруселей") {
                 showCarouselEditor = true
             }

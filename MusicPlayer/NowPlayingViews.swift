@@ -32,9 +32,7 @@ struct CompactPlayer<Actions: View>: View {
             if isHome {
                 VStack(spacing: 10) {
                     trackInfo.padding(.horizontal, 8)
-                    controls
-                        .padding(8)
-                        .glassEffect(.clear, in: .rect(cornerRadius: 22))
+                    controls.padding(8)
                 }
             } else {
                 VStack(spacing: 4) {
@@ -43,7 +41,12 @@ struct CompactPlayer<Actions: View>: View {
                 }
                 .padding(.horizontal, 8)
                 .frame(height: CompactPlayerLayout.barHeight)
-                .glassEffect(.clear, in: .rect(cornerRadius: 24))
+                .background(.background, in: .rect(cornerRadius: 24))
+                .overlay {
+                    RoundedRectangle(cornerRadius: 24)
+                        .strokeBorder(.primary.opacity(0.10))
+                        .allowsHitTesting(false)
+                }
             }
         }
         .accessibilityElement(children: .contain)
@@ -57,6 +60,7 @@ struct CompactPlayer<Actions: View>: View {
                 .frame(width: artworkSize, height: artworkSize)
             NowPlayingTrackInfo(track: playback.current, compact: !isHome)
                 .frame(maxWidth: .infinity, alignment: .leading)
+            PlaybackQualityMenu(playback: playback)
             if let track = playback.current {
                 if isHome { FavoriteButton(track: track, library: library) }
                 TrackActionsMenu { trackActions(track) }
@@ -158,6 +162,7 @@ struct MusicBar<Actions: View>: View {
                     .disabled(playback.current == nil)
                 PlayerIcon(symbol: "slider.vertical.3", title: "Эквалайзер", size: 17,
                            active: playback.equalizerEnabled, action: openEqualizer)
+                PlaybackQualityMenu(playback: playback)
                 AudioOutputButton(size: 17)
                 VolumeButton(playback: playback)
             }
@@ -300,6 +305,7 @@ struct PlayerPresentation<Actions: View>: View, Animatable {
                        active: queueIsOpen, action: toggleQueue)
             PlayerIcon(symbol: "slider.vertical.3", title: "Эквалайзер", active: playback.equalizerEnabled,
                        action: openEqualizer)
+            PlaybackQualityMenu(playback: playback)
             AudioOutputButton()
             VolumeButton(playback: playback, arrowEdge: .bottom)
             Spacer()
@@ -495,6 +501,35 @@ struct PlayerIcon: View {
         .buttonStyle(PlayerPressStyle())
         .help(title)
         .accessibilityLabel(title)
+    }
+}
+
+struct PlaybackQualityMenu: View {
+    let playback: Playback
+
+    var body: some View {
+        Menu {
+            Picker("Качество Яндекс Музыки", selection: Binding(
+                get: { playback.yandexQuality },
+                set: { playback.setYandexQuality($0) }
+            )) {
+                ForEach(YandexPlaybackQuality.allCases, id: \.self) { quality in
+                    Text(quality.title).tag(quality)
+                }
+            }
+            .pickerStyle(.inline)
+        } label: {
+            Image(systemName: "waveform.path")
+                .font(.system(size: 15, weight: .semibold))
+                .frame(width: 27, height: 29)
+                .accessibilityLabel("Качество Яндекс Музыки")
+        }
+        .menuStyle(.borderlessButton)
+        .menuIndicator(.hidden)
+        .fixedSize()
+        .help("Качество Яндекс Музыки · \(playback.yandexQuality.title)")
+        .accessibilityValue(playback.yandexQuality.title)
+        .accessibilityIdentifier("player.quality")
     }
 }
 

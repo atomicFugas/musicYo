@@ -1,6 +1,18 @@
 import CryptoKit
 import Foundation
 
+enum YandexPlaybackQuality: String, CaseIterable, Sendable {
+    case economy
+    case best
+
+    var title: String {
+        switch self {
+        case .economy: "Эконом"
+        case .best: "Лучшее"
+        }
+    }
+}
+
 struct YandexMusicAPI: Sendable {
     static let website = URL(string: "https://music.yandex.ru")!
     private static let api = URL(string: "https://api.music.yandex.net")!
@@ -387,7 +399,7 @@ struct YandexMusicAPI: Sendable {
                                                     body: encoder.encode(Body(feedbacks: events)), timeout: 3)
     }
 
-    func audioURL(_ track: MusicStream) async throws -> URL {
+    func audioURL(_ track: MusicStream, quality: YandexPlaybackQuality = .best) async throws -> URL {
         struct Option: Decodable {
             let codec: String
             let bitrateInKbps: Int
@@ -396,9 +408,14 @@ struct YandexMusicAPI: Sendable {
         }
         guard track.service == .yandex, Self.isTrackID(track.trackID) else { throw Failure.unavailable }
         let options: [Option] = try await request("tracks/\(track.trackID)/download-info")
-        guard let option = options.filter({ $0.codec == "mp3" && !$0.preview })
-            .max(by: { $0.bitrateInKbps < $1.bitrateInKbps }),
-              Self.isYandexAsset(option.downloadInfoUrl) else { throw Failure.unavailable }
+        let streams = options.filter {
+            $0.codec == "mp3" && !$0.preview && $0.bitrateInKbps > 0 && Self.isYandexAsset($0.downloadInfoUrl)
+        }
+        let option = switch quality {
+        case .economy: streams.min { $0.bitrateInKbps < $1.bitrateInKbps }
+        case .best: streams.max { $0.bitrateInKbps < $1.bitrateInKbps }
+        }
+        guard let option else { throw Failure.unavailable }
 
         // The legacy full MP3 response supplies a short-lived CDN ticket for this track.
         let (data, response) = try await Self.session.data(from: option.downloadInfoUrl)
